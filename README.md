@@ -4075,6 +4075,7 @@ local OnTalkToNPC = Remotes:WaitForChild("OnTalkToNPC")
 local CommF = Remotes:WaitForChild("CommF_")
 local RF_CaveDungeonAction = Net:WaitForChild("RF/CaveDungeonAction")
 local RF_SubmarineWorkerSpeak = Net:WaitForChild("RF/SubmarineWorkerSpeak")
+local RF_SubmarineTransportation = Net:WaitForChild("RF/SubmarineTransportation")
 
 local AbilityModel = nil
 do
@@ -4152,6 +4153,33 @@ local function moveTo(targetPos, speed)
 	end
 	Moving = false
 	return true
+end
+
+local function moveToStepped(targetPos, step)
+	step = step or 100
+	local root = hrp()
+	if not root then
+		return false
+	end
+	local guard = 0
+	while (targetPos - root.Position).Magnitude > step and guard < 40 and not Run.stop and alive() do
+		guard = guard + 1
+		local dir = targetPos - root.Position
+		local mid = root.Position + dir.Unit * step
+		if not moveTo(mid) then
+			return false
+		end
+		task.wait(0.12)
+		root = hrp()
+		if not root then
+			return false
+		end
+		if root.Position.Y > -100 then
+			log("moveToStepped aborted: surfaced Y=" .. math.floor(root.Position.Y))
+			return false
+		end
+	end
+	return moveTo(targetPos)
 end
 
 local function holdPosition(cf)
@@ -4307,7 +4335,7 @@ local function findNewBoatSince(before, typeName)
 	return pick
 end
 
-local KNOWN_BOAT_DEALER_POS = Vector3.new(-16928.928, 7.766, 434.620)
+local KNOWN_BOAT_DEALER_POS = Vector3.new(-16927.451, 9.086, 433.864)
 
 local function findNearestBoatDealer()
 	local root = hrp()
@@ -4386,13 +4414,13 @@ local function ensureBoatSeated()
 			end
 		end
 		log(("BOAT snapshot before=%d boatsFolder=%s"):format(beforeCount, tostring(folder0 ~= nil)))
-		local dealer = findNearestBoatDealer()
+		local dealer = { Name = "Boat Dealer (West Dock Tiki)", Pos = KNOWN_BOAT_DEALER_POS, Dist = 0, Source = "TikiWestDock", WsCount = 0, RsCount = 0 }
 		local bought = false
 		if dealer then
 			local dpos = dealer.Pos
 			local root0 = hrp()
 			log(("BOAT dealer found name=%s source=%s pos=%s distBefore=%s wsCount=%d rsCount=%d"):format(dealer.Name, tostring(dealer.Source), tostring(dpos), tostring(root0 and math.floor((dpos - root0.Position).Magnitude) or -1), dealer.WsCount or 0, dealer.RsCount or 0))
-			Panel.action("Comprando barco no Boat Dealer local (" .. BOAT_TYPE .. ")...")
+			Panel.action("Comprando barco no Boat Dealer (West Dock Tiki) (" .. BOAT_TYPE .. ")...")
 			local arrived = moveTo(dpos + Vector3.new(0, 6, 0))
 			local root = hrp()
 			log(("BOAT travel to dealer arrived=%s distAfter=%s rootPos=%s stop=%s"):format(tostring(arrived), tostring(root and math.floor((dpos - root.Position).Magnitude) or -1), tostring(root and root.Position), tostring(Run.stop or FarmStop.stop)))
@@ -4522,8 +4550,12 @@ local function driveBoatTo(targetPos, timeoutSec)
 		return false
 	end
 	local function sendKey(key, down)
+		local kc = type(key) == "string" and Enum.KeyCode[key] or key
+		if kc == nil then
+			return
+		end
 		pcall(function()
-			VirtualInputManager:SendKeyEvent(down, key, false, game)
+			VirtualInputManager:SendKeyEvent(down, kc, false, game)
 		end)
 	end
 	local steerKey = nil
@@ -5578,6 +5610,79 @@ local function npcRefPos()
 	return nil
 end
 
+local function returnFromSubmerged(targetPos)
+	local root0 = hrp()
+	if not root0 or root0.Position.Y > -200 then
+		return true
+	end
+	local workerPos = nil
+	for _, folder in ipairs({ Workspace:FindFirstChild("NPCs"), ReplicatedStorage:FindFirstChild("NPCs") }) do
+		if folder and not workerPos then
+			for _, m in ipairs(folder:GetChildren()) do
+				if string.find(string.lower(m.Name), "submarine worker2", 1, true) then
+					local ok, cf = pcall(function()
+						return m:GetPivot()
+					end)
+					if ok and cf.Position.Y < -100 then
+						workerPos = cf.Position
+						break
+					end
+				end
+			end
+		end
+	end
+	if not workerPos then
+		workerPos = Vector3.new(11427.92, -2156.36, 9726.24)
+	end
+	log(("SUBMARINE return: going to Worker2 pos=%s"):format(tostring(workerPos)))
+	moveTo(workerPos + Vector3.new(0, 6, 0))
+	task.wait(0.5)
+	local okL, locs = pcall(function()
+		return RF_SubmarineTransportation:InvokeServer("GetAvailableLocations")
+	end)
+	log(("SUBMARINE return GetAvailableLocations ok=%s type=%s"):format(tostring(okL), tostring(type(locs))))
+	if not okL or type(locs) ~= "table" then
+		return false
+	end
+	local best, bestD = nil, nil
+	for _, e in pairs(locs) do
+		if type(e) == "table" and e.Name and e.EndLocation then
+			local ep = typeof(e.EndLocation) == "CFrame" and e.EndLocation.Position or e.EndLocation
+			if typeof(ep) == "Vector3" then
+				local d = targetPos and (ep - targetPos).Magnitude or 0
+				if not bestD or d < bestD then
+					best, bestD = e, d
+				end
+			end
+		end
+	end
+	if not best then
+		log("SUBMARINE return: nenhuma location utilizavel na lista")
+		return false
+	end
+	log(("SUBMARINE return destino=%s distAlvo=%d"):format(tostring(best.Name), math.floor(bestD or -1)))
+	local okT, resT = pcall(function()
+		return RF_SubmarineTransportation:InvokeServer("InitiateTeleport", best)
+	end)
+	log(("SUBMARINE return InitiateTeleport ok=%s type=%s res=%s"):format(tostring(okT), tostring(type(resT)), tostring(resT)))
+	local t = 0
+	repeat
+		task.wait(0.3)
+		t = t + 0.3
+		local rN = hrp()
+		if rN and rN.Position.Y > -200 then
+			break
+		end
+	until t > 20 or Run.stop or FarmStop.stop
+	local rEnd = hrp()
+	local surfaced = rEnd ~= nil and rEnd.Position.Y > -200
+	log(("SUBMARINE return surfaced=%s Y=%s"):format(tostring(surfaced), tostring(rEnd and math.floor(rEnd.Position.Y) or -9999)))
+	if surfaced then
+		task.wait(0.8)
+	end
+	return surfaced
+end
+
 local function clickDialogueAbilities()
 	local pg = LocalPlayer:FindFirstChild("PlayerGui")
 	if not pg then
@@ -5612,6 +5717,7 @@ local function openSession()
 	end
 
 	Panel.action("Localizando NPC " .. CFG.NPC .. "...")
+	local returnTried, resetTried = false, false
 	local npc
 	for _ = 1, 20 do
 		if Run.stop then
@@ -5623,7 +5729,27 @@ local function openSession()
 		end
 		local ref = npcRefPos()
 		local root = hrp()
-		if ref and root and (root.Position - ref).Magnitude > 45 then
+		if ref and root and root.Position.Y < -200 then
+			if not returnTried then
+				returnTried = true
+				Panel.action("Ilha subaquática detectada — voltando ao mundo normal pelo Submarine Worker2...")
+				returnFromSubmerged(ref)
+			elseif not resetTried then
+				resetTried = true
+				Panel.action("Portal de retorno falhou — resetando para voltar à superfície...")
+				log("OPENSESSION submerged: portal return failed — resetting character")
+				local hh = hum()
+				if hh then
+					pcall(function()
+						hh.Health = 0
+					end)
+				end
+				task.wait(3)
+			else
+				Panel.action("Ainda submerso — tentando voltar pelo portal de novo...")
+				returnTried = false
+			end
+		elseif ref and root and (root.Position - ref).Magnitude > 45 then
 			Panel.action("Viajando até " .. CFG.NPC .. "...")
 			moveTo(ref + Vector3.new(0, 6, 0))
 		else
@@ -5965,10 +6091,14 @@ local function castSkill(key)
 	if not skillReady(key) then
 		return false
 	end
+	local kc = type(key) == "string" and Enum.KeyCode[key] or key
+	if kc == nil then
+		return false
+	end
 	pcall(function()
-		VirtualInputManager:SendKeyEvent(true, key, false, game)
+		VirtualInputManager:SendKeyEvent(true, kc, false, game)
 		task.wait(0.06)
-		VirtualInputManager:SendKeyEvent(false, key, false, game)
+		VirtualInputManager:SendKeyEvent(false, kc, false, game)
 	end)
 	return true
 end
@@ -6042,6 +6172,34 @@ local function bringMobTo(enemy)
 	end
 end
 
+local function otherSpawnForMob(fromPos, mobName)
+	local ml = string.lower(mobName or "")
+	if ml == "" then
+		return nil
+	end
+	local world = Workspace:FindFirstChild("_WorldOrigin")
+	local spawns = world and world:FindFirstChild("EnemySpawns")
+	if not spawns then
+		return nil
+	end
+	local best, bestD = nil, nil
+	for _, c in ipairs(spawns:GetChildren()) do
+		local base = string.lower(string.gsub(c.Name, "%s*%[Lv%.%s*%d+%]", ""))
+		if base == ml then
+			local ok, cf = pcall(function()
+				return c.CFrame
+			end)
+			if ok and typeof(cf) == "CFrame" then
+				local d = (cf.Position - fromPos).Magnitude
+				if d > 80 and (not bestD or d < bestD) then
+					best, bestD = cf.Position, d
+				end
+			end
+		end
+	end
+	return best
+end
+
 local function farmUntil(check, label, opts)
 	opts = opts or {}
 	local deadline = os.clock() + (opts.maxTime or 300)
@@ -6108,6 +6266,9 @@ local function farmUntil(check, label, opts)
 				local spawn
 				if opts.huntPos then
 					spawn = opts.huntPos
+					if opts.matchNames and (opts.huntPos - root.Position).Magnitude <= 80 then
+						spawn = otherSpawnForMob(root.Position, opts.matchNames[1]) or opts.huntPos
+					end
 				elseif opts.matchNames then
 					spawn = nearestSpawnFor(root.Position, opts.matchNames[1]) or nearestSpawn(root.Position)
 				else
@@ -6115,8 +6276,16 @@ local function farmUntil(check, label, opts)
 				end
 				if spawn and spawn.Y < -100 and root.Position.Y > -100 then
 					Panel.action(label .. " · spawn submerso mas jogador fora da ilha — nao entrando na agua...")
+					if opts.huntPos then
+						releaseHover()
+						return false, "needSubmerged"
+					end
 				elseif spawn and (spawn - root.Position).Magnitude > 60 then
-					moveTo(spawn + Vector3.new(0, 12, 0))
+					if root.Position.Y < -100 then
+						moveToStepped(spawn + Vector3.new(0, 12, 0))
+					else
+						moveTo(spawn + Vector3.new(0, 12, 0))
+					end
 				end
 			end
 			task.wait(0.5)
@@ -6153,7 +6322,11 @@ local function farmUntil(check, label, opts)
 		local hoverCf = hoverCFrame(epos, root.Position, hoverY)
 		if (hoverCf.Position - root.Position).Magnitude > 7 then
 			Panel.action(label .. " · voando até " .. enemy.Name)
-			moveTo(hoverCf.Position)
+			if root.Position.Y < -100 then
+				moveToStepped(hoverCf.Position)
+			else
+				moveTo(hoverCf.Position)
+			end
 			sleepRand(0.05, 0.16)
 		end
 		holdPosition(hoverCf)
@@ -7245,7 +7418,36 @@ local function travelSubmerged()
 	return false
 end
 
+local function questFrame()
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	local main = pg and pg:FindFirstChild("Main")
+	return main and main:FindFirstChild("Quest")
+end
+
+local function questTitleText()
+	local qf = questFrame()
+	local container = qf and qf:FindFirstChild("Container")
+	local title = container and container:FindFirstChild("QuestTitle")
+	local lbl = title and title:FindFirstChild("Title")
+	return lbl and tostring(lbl.Text) or ""
+end
+
 local function questProgress()
+	local qf = questFrame()
+	if qf then
+		if not qf.Visible then
+			return nil, nil
+		end
+		for _, d in ipairs(qf:GetDescendants()) do
+			if d:IsA("TextLabel") and d.Visible then
+				local cur, need = string.match(d.Text or "", "(%d+)%s*/%s*(%d+)")
+				if cur and need then
+					return tonumber(cur), tonumber(need)
+				end
+			end
+		end
+		return nil, nil
+	end
 	local pg = LocalPlayer:FindFirstChild("PlayerGui")
 	local main = pg and pg:FindFirstChild("Main")
 	if not main then
@@ -7321,19 +7523,25 @@ local function autoFarmLoop()
 				task.wait(2)
 			end
 		end
-		if pick.Pos and submergedOk then
+		local titleNow = string.lower(questTitleText())
+		local questActive = q ~= nil and titleNow ~= "" and string.find(titleNow, mobLower, 1, true) ~= nil
+		if pick.Pos and submergedOk and not questActive then
 			local giverPos, giverName = nil, nil
 			if q then
 				giverPos, giverName = findQuestGiverNear(pick.Pos)
 			end
 			if giverPos and (giverPos - pick.Pos).Magnitude < 2500 then
-				moveTo(giverPos + Vector3.new(0, 8, 0))
+				if pick.Underwater then
+					moveToStepped(giverPos + Vector3.new(0, 8, 0))
+				else
+					moveTo(giverPos + Vector3.new(0, 8, 0))
+				end
 				log(("AutoFarm quest giver %s near spawn %s dist=%d"):format(tostring(giverName), pick.Mob, math.floor((giverPos - pick.Pos).Magnitude)))
 			else
 				moveTo(pick.Pos + Vector3.new(0, 15, 0))
 			end
 		end
-		if q then
+		if q and not questActive then
 			pcall(function()
 				CommF:InvokeServer("AbandonQuest")
 			end)
@@ -7348,11 +7556,17 @@ local function autoFarmLoop()
 			else
 				Panel.action(("Auto Farm: quest %s [%d] — derrotar %s x%d"):format(q.Name, q.Idx, pick.Mob, q.Count))
 			end
+		elseif q then
+			log(("Auto Farm: quest %s ja ativa (%s) — nao reiniciando"):format(q.Name, tostring(questTitleText())))
 		end
 		Panel.action(("Auto Farm: nível %d — alvo %s [Lv %d] a %s studs%s"):format(level, pick.Mob, pick.SpawnLevel, pick.Dist >= 0 and tostring(math.floor(pick.Dist)) or "?", q and "" or " (sem quest multi-mob, farmando direto)"))
 		log(("AutoFarm pick level=%d mob=%s spawnLv=%d dist=%s quest=%s"):format(level, pick.Mob, pick.SpawnLevel, tostring(pick.Dist and math.floor(pick.Dist) or -1), tostring(q and q.Name)))
 		local function qdone()
 			if not q then
+				return false
+			end
+			local titleQ = string.lower(questTitleText())
+			if titleQ ~= "" and not string.find(titleQ, mobLower, 1, true) then
 				return false
 			end
 			local cur, need = questProgress()
@@ -7362,7 +7576,7 @@ local function autoFarmLoop()
 			end
 			return false
 		end
-		local ok = farmUntil(qdone, "Auto Farm: " .. pick.Mob, {
+		local ok, why = farmUntil(qdone, "Auto Farm: " .. pick.Mob, {
 			checkEvery = 5,
 			burst = 1.6,
 			maxTime = q and 420 or 120,
@@ -7372,6 +7586,12 @@ local function autoFarmLoop()
 			bringMob = true,
 			radius = 400,
 		})
+		if why == "needSubmerged" and not AF.stop then
+			Panel.action("Auto Farm: jogador voltou à superfície — repetindo o portal submerso...")
+			log("AutoFarm farmUntil needSubmerged -> re-travel portal")
+			task.wait(1)
+			continue
+		end
 		if not ok and not AF.stop then
 			Panel.action("Auto Farm: tempo da quest esgotado, tentando de novo...")
 			task.wait(1.5)
