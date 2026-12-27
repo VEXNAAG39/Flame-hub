@@ -4074,6 +4074,7 @@ local Remotes = ReplicatedStorage:WaitForChild("Remotes")
 local OnTalkToNPC = Remotes:WaitForChild("OnTalkToNPC")
 local CommF = Remotes:WaitForChild("CommF_")
 local RF_CaveDungeonAction = Net:WaitForChild("RF/CaveDungeonAction")
+local RF_SubmarineWorkerSpeak = Net:WaitForChild("RF/SubmarineWorkerSpeak")
 
 local AbilityModel = nil
 do
@@ -4651,6 +4652,7 @@ local function driveBoatTo(targetPos, timeoutSec)
 	local immobileWindows = 0
 	local boostDown = true
 	local lastSpdWin = 0
+	local driveStartAt = os.clock()
 	local deadline = os.clock() + effTimeout
 	while not Run.stop and not FarmStop.stop and os.clock() < deadline do
 		if not seat.Parent then
@@ -4758,6 +4760,7 @@ local function driveBoatTo(targetPos, timeoutSec)
 					if ns and ns.Parent then
 						seat = ns
 						startSeatPos = seat.Position
+						driveStartAt = os.clock()
 						lastStuckPos = seat.Position
 						lastStuckDist = nil
 						immobileWindows = 0
@@ -6003,6 +6006,42 @@ local SEA_ZONES = {
 	Vector3.new(-44542, 35, -1245),
 }
 
+local function bringMobTo(enemy)
+	if not enemy or not enemy:IsA("Model") then
+		return
+	end
+	local parent = enemy.Parent
+	if parent and (parent.Name == "SeaBeasts" or parent.Name == "SeaEvents") then
+		return
+	end
+	local humE = enemy:FindFirstChildOfClass("Humanoid")
+	local hrpE = enemy:FindFirstChild("HumanoidRootPart")
+	local rootP = hrp()
+	if not humE or not hrpE or not rootP or humE.Health <= 0 then
+		return
+	end
+	pcall(function()
+		if type(sethiddenproperty) == "function" then
+			sethiddenproperty(LocalPlayer, "SimulationRadius", math.huge)
+		end
+		humE.WalkSpeed = 0
+		humE.JumpPower = 0
+	end)
+	pcall(function()
+		hrpE.CanCollide = false
+	end)
+	pcall(function()
+		hrpE.AssemblyLinearVelocity = Vector3.zero
+		hrpE.AssemblyAngularVelocity = Vector3.zero
+	end)
+	local dest = Vector3.new(rootP.Position.X, hrpE.Position.Y, rootP.Position.Z)
+	local dist = (dest - hrpE.Position).Magnitude
+	if dist > 4 and dist < 400 then
+		local tw = TweenService:Create(hrpE, TweenInfo.new(math.clamp(dist / 300, 0.08, 0.5), Enum.EasingStyle.Linear), { CFrame = CFrame.new(dest, Vector3.new(rootP.Position.X, hrpE.Position.Y, rootP.Position.Z)) })
+		tw:Play()
+	end
+end
+
 local function farmUntil(check, label, opts)
 	opts = opts or {}
 	local deadline = os.clock() + (opts.maxTime or 300)
@@ -6074,7 +6113,9 @@ local function farmUntil(check, label, opts)
 				else
 					spawn = nearestSpawn(root.Position)
 				end
-				if spawn and (spawn - root.Position).Magnitude > 60 then
+				if spawn and spawn.Y < -100 and root.Position.Y > -100 then
+					Panel.action(label .. " · spawn submerso mas jogador fora da ilha — nao entrando na agua...")
+				elseif spawn and (spawn - root.Position).Magnitude > 60 then
 					moveTo(spawn + Vector3.new(0, 12, 0))
 				end
 			end
@@ -6137,6 +6178,9 @@ local function farmUntil(check, label, opts)
 				local a = ensureAnchor()
 				a.CFrame = cf2
 				r2.CFrame = cf2
+			end
+			if opts.bringMob then
+				bringMobTo(enemy)
 			end
 			if not fireHit(enemy, opts) then
 				break
@@ -7017,14 +7061,14 @@ local function spawnMobName(name)
 	return string.gsub(name or "", "%s*%[Lv%.%s*%d+%]", "")
 end
 
-local function pickMobByLevel(level)
+local function pickMobByLevel(level, allowUnderwater)
 	local world = Workspace:FindFirstChild("_WorldOrigin")
 	local spawns = world and world:FindFirstChild("EnemySpawns")
 	local root = hrp()
 	if not spawns or not root then
 		return nil
 	end
-	local best = nil
+	local cands = {}
 	for _, c in ipairs(spawns:GetChildren()) do
 		local sl = parseSpawnLevel(c.Name)
 		if sl and sl <= level then
@@ -7032,14 +7076,28 @@ local function pickMobByLevel(level)
 				return c.CFrame
 			end)
 			if ok and typeof(cf) == "CFrame" then
-				local dist = (cf.Position - root.Position).Magnitude
-				if not best or sl > best.SpawnLevel or (sl == best.SpawnLevel and dist < best.Dist) then
-					best = { Mob = spawnMobName(c.Name), SpawnLevel = sl, Pos = cf.Position, Dist = dist }
-				end
+				cands[#cands + 1] = { Mob = spawnMobName(c.Name), SpawnLevel = sl, Pos = cf.Position, Dist = (cf.Position - root.Position).Magnitude, Underwater = cf.Position.Y < -100 }
 			end
 		end
 	end
-	return best
+	if #cands == 0 then
+		return nil
+	end
+	table.sort(cands, function(a, b)
+		if a.SpawnLevel ~= b.SpawnLevel then
+			return a.SpawnLevel > b.SpawnLevel
+		end
+		return a.Dist < b.Dist
+	end)
+	if allowUnderwater == false then
+		for _, cand in ipairs(cands) do
+			if not cand.Underwater then
+				return cand
+			end
+		end
+		return nil
+	end
+	return cands[1]
 end
 
 local function findQuestForMob(mob, level)
@@ -7066,6 +7124,32 @@ local function findQuestForMob(mob, level)
 	return best
 end
 
+local function findQuestGiverNear(pos)
+	if not pos then
+		return nil, nil
+	end
+	local best, bestD, bestName = nil, nil, nil
+	for _, entry in ipairs({ { Workspace:FindFirstChild("NPCs"), "WS" }, { ReplicatedStorage:FindFirstChild("NPCs"), "RS" } }) do
+		local folder = entry[1]
+		if folder then
+			for _, m in ipairs(folder:GetChildren()) do
+				if string.find(string.lower(m.Name), "quest giver", 1, true) then
+					local ok, cf = pcall(function()
+						return m:GetPivot()
+					end)
+					if ok then
+						local d = (cf.Position - pos).Magnitude
+						if not bestD or d < bestD then
+							best, bestD, bestName = cf.Position, d, m.Name
+						end
+					end
+				end
+			end
+		end
+	end
+	return best, bestName
+end
+
 local function pickQuest(level)
 	if not QuestsData then
 		return nil
@@ -7087,6 +7171,78 @@ local function pickQuest(level)
 		end
 	end
 	return best
+end
+
+local function travelSubmerged()
+	local root0 = hrp()
+	if root0 and root0.Position.Y < -200 then
+		log("SUBMARINE already submerged (Y<-200) — skipping portal")
+		return true
+	end
+	local function findWorker()
+		local root = hrp()
+		local best, bestD, bestSrc = nil, nil, nil
+		for _, entry in ipairs({ { Workspace:FindFirstChild("NPCs"), "WS" }, { ReplicatedStorage:FindFirstChild("NPCs"), "RS" } }) do
+			local folder, label = entry[1], entry[2]
+			if folder and root then
+				for _, m in ipairs(folder:GetChildren()) do
+					if string.find(string.lower(m.Name), "submarine worker") then
+						local ok, cf = pcall(function()
+							return m:GetPivot()
+						end)
+						if ok and cf.Position.Y > -100 then
+							local d = (cf.Position - root.Position).Magnitude
+							if not bestD or d < bestD then
+								best, bestD, bestSrc = m, d, label
+							end
+						end
+					end
+				end
+			end
+		end
+		return best, bestSrc
+	end
+	local worker, src = findWorker()
+	if worker then
+		local ok, cf = pcall(function()
+			return worker:GetPivot()
+		end)
+		if ok then
+			log(("SUBMARINE worker found source=%s pos=%s"):format(tostring(src), tostring(cf.Position)))
+			moveTo(cf.Position + Vector3.new(0, 6, 0))
+			task.wait(0.5)
+		end
+	else
+		log("SUBMARINE worker (above water) not found in WS/RS NPCs — fallback coord -16417.6, 74.26, 1811.3")
+		moveTo(Vector3.new(-16417.6, 74.26, 1811.3))
+		task.wait(0.5)
+	end
+	local npcOk, npcRes = pcall(function()
+		return CommF:InvokeServer("NPC", "Submarine Worker")
+	end)
+	log(("SUBMARINE CommF NPC ok=%s res=%s"):format(tostring(npcOk), tostring(npcRes)))
+	task.wait(0.5)
+	local ok, res = pcall(function()
+		return RF_SubmarineWorkerSpeak:InvokeServer("TravelToSubmergedIsland")
+	end)
+	log(("SUBMARINE travel ok=%s res=%s"):format(tostring(ok), tostring(res)))
+	local t = 0
+	repeat
+		task.wait(0.3)
+		t = t + 0.3
+		local rN = hrp()
+		if rN and rN.Position.Y < -200 then
+			break
+		end
+	until t > 20 or Run.stop or FarmStop.stop
+	local rEnd = hrp()
+	if rEnd and rEnd.Position.Y < -200 then
+		task.wait(1)
+		log("SUBMARINE arrived (Y<-200)")
+		return true
+	end
+	log(("SUBMARINE travel nao chegou (Y=%s)"):format(tostring(rEnd and math.floor(rEnd.Position.Y) or -9999)))
+	return false
 end
 
 local function questProgress()
@@ -7133,7 +7289,55 @@ local function autoFarmLoop()
 			pick = { Mob = q.Mob, SpawnLevel = q.LevelReq, Pos = nil, Dist = -1 }
 		end
 		local mobLower = string.lower(pick.Mob)
+		local submergedOk = not pick.Underwater
+		if pick.Underwater then
+			Panel.action("Auto Farm: alvo submerso — indo ao portal do Submarine Worker...")
+			submergedOk = travelSubmerged()
+			if not submergedOk then
+				local alt = pickMobByLevel(level, false)
+				if alt then
+					pick = alt
+					mobLower = string.lower(pick.Mob)
+					q = findQuestForMob(pick.Mob, level)
+					submergedOk = true
+					Panel.action(("Auto Farm: portal submerso falhou — alvo acima da água: %s [Lv %d]"):format(pick.Mob, pick.SpawnLevel))
+					log(("AutoFarm submerged travel failed, fallback mob=%s spawnLv=%d"):format(pick.Mob, pick.SpawnLevel))
+				else
+					Panel.action("Auto Farm: portal submerso falhou e sem alvo acima da água — tentando de novo...")
+					log("AutoFarm submerged travel failed, no above-water fallback")
+					task.wait(3)
+					continue
+				end
+			end
+		end
+		if q and q.Name == "FishmanQuest" and pick.Pos then
+			local r0 = hrp()
+			if r0 and (pick.Pos - r0.Position).Magnitude > 10000 then
+				local resE = nil
+				pcall(function()
+					resE = CommF:InvokeServer("requestEntrance", Vector3.new(61163.85, 11.67, 1819.78))
+				end)
+				log(("AutoFarm Fishman portal requestEntrance res=%s"):format(tostring(resE)))
+				task.wait(2)
+			end
+		end
+		if pick.Pos and submergedOk then
+			local giverPos, giverName = nil, nil
+			if q then
+				giverPos, giverName = findQuestGiverNear(pick.Pos)
+			end
+			if giverPos and (giverPos - pick.Pos).Magnitude < 2500 then
+				moveTo(giverPos + Vector3.new(0, 8, 0))
+				log(("AutoFarm quest giver %s near spawn %s dist=%d"):format(tostring(giverName), pick.Mob, math.floor((giverPos - pick.Pos).Magnitude)))
+			else
+				moveTo(pick.Pos + Vector3.new(0, 15, 0))
+			end
+		end
 		if q then
+			pcall(function()
+				CommF:InvokeServer("AbandonQuest")
+			end)
+			task.wait(0.15)
 			local res = nil
 			pcall(function()
 				res = CommF:InvokeServer("StartQuest", q.Name, q.Idx)
@@ -7165,6 +7369,7 @@ local function autoFarmLoop()
 			useMode = true,
 			matchNames = { mobLower },
 			huntPos = pick.Pos,
+			bringMob = true,
 			radius = 400,
 		})
 		if not ok and not AF.stop then
