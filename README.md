@@ -4658,12 +4658,23 @@ local function driveBoatTo(targetPos, timeoutSec)
 		routeMode = "exit"
 		exitWP = computeExitWP(seat.Position, targetPos) or targetPos
 	end
+	-- PATCH: 2026-12-29 seat.MaxSpeed=300 removido (inerte: Sim nao le a
+	-- propriedade; teto de velocidade vem de Sim.getMaxSpeed por template).
+	releaseHover()
+	local boatTemplate, boatFlight = nil, nil
+	if Boat.model then
+		pcall(function()
+			boatTemplate = Boat.model:GetAttribute("BoatTemplate")
+		end)
+		pcall(function()
+			boatFlight = Boat.model:GetAttribute("BoatFlight")
+		end)
+	end
+	local flyCapable = boatTemplate == "The Sentinel" or (type(boatFlight) == "number" and boatFlight > 0)
 	log(("BOAT drive(seated) start seatPos=%s target=%s dist=%d timeout=%d alt=%d route=%s isl=%s"):format(tostring(seat.Position), tostring(targetPos), math.floor(dist0), effTimeout, math.floor(seat.Position.Y), routeMode, tostring(isl0 and math.floor(isl0) or -1)))
+	log(("BOAT drive attrs template=%s flight=%s flyCapable=%s (MaxSpeed do seat e inerte no sistema novo; teto vem da Sim)"):format(tostring(boatTemplate), tostring(boatFlight), tostring(flyCapable)))
 	sendKey("W", true)
 	sendKey("LeftShift", true)
-	pcall(function()
-		seat.MaxSpeed = 300
-	end)
 	local wDown = true
 	local ok = false
 	local abortHelm = false
@@ -4717,7 +4728,7 @@ local function driveBoatTo(targetPos, timeoutSec)
 		local currentTarget = (routeMode == "exit" and exitWP) or targetPos
 		if os.clock() - lastTickLogAt >= 5 then
 			lastTickLogAt = os.clock()
-			log(("BOAT drive tick route=%s dist=%d alt=%d moved=%d spd=%d isl=%s stuck=%d"):format(routeMode, math.floor(flatDist), math.floor(seatPos.Y), math.floor((seatPos - startSeatPos).Magnitude), math.floor(lastSpdWin), tostring(islNow and math.floor(islNow) or -1), stuckCount))
+			log(("BOAT drive tick route=%s dist=%d alt=%d moved=%d spd=%d isl=%s stuck=%d cross=%.2f wp=%s"):format(routeMode, math.floor(flatDist), math.floor(seatPos.Y), math.floor((seatPos - startSeatPos).Magnitude), math.floor(lastSpdWin), tostring(islNow and math.floor(islNow) or -1), stuckCount, lastCrossY, tostring((routeMode == "exit" and exitWP) and math.floor((exitWP - seatPos).Magnitude) or -1)))
 		end
 		if routeMode == "target" and islNow and islNow < 400 then
 			routeMode = "exit"
@@ -4739,10 +4750,11 @@ local function driveBoatTo(targetPos, timeoutSec)
 					log(("BOAT drive exit held: corridor blocked isl=%d"):format(math.floor(islNow)))
 				end
 			end
-			if routeMode == "exit" and os.clock() - lastExitAt >= 2 then
+			if routeMode == "exit" and os.clock() - lastExitAt >= 8 then
 				lastExitAt = os.clock()
 				local wp = computeExitWP(seatPos, targetPos)
-				if wp then
+				if wp and (not exitWP or (wp - exitWP).Magnitude > 300) then
+					log(("BOAT drive exitWP mudou dist=%d (heading recalculado)"):format(math.floor((wp - seatPos).Magnitude)))
 					exitWP = wp
 					currentTarget = wp
 				end
@@ -4791,6 +4803,18 @@ local function driveBoatTo(targetPos, timeoutSec)
 					local ns = ensureBoatSeated()
 					if ns and ns.Parent then
 						seat = ns
+						releaseHover()
+						boatTemplate, boatFlight = nil, nil
+						if Boat.model then
+							pcall(function()
+								boatTemplate = Boat.model:GetAttribute("BoatTemplate")
+							end)
+							pcall(function()
+								boatFlight = Boat.model:GetAttribute("BoatFlight")
+							end)
+						end
+						flyCapable = boatTemplate == "The Sentinel" or (type(boatFlight) == "number" and boatFlight > 0)
+						log(("BOAT drive respawn attrs template=%s flight=%s flyCapable=%s"):format(tostring(boatTemplate), tostring(boatFlight), tostring(flyCapable)))
 						startSeatPos = seat.Position
 						driveStartAt = os.clock()
 						lastStuckPos = seat.Position
@@ -4841,7 +4865,14 @@ local function driveBoatTo(targetPos, timeoutSec)
 				sendKey("W", true)
 				wDown = true
 			end
-			local wantBoost = (not islNow or islNow >= 1000) and lastSpdWin < 135
+			local wantBoost
+			if flyCapable then
+				-- voo legitimo: bit boost (LeftShift) alimenta o Booster da Sim
+				-- (fuel queima/recarrega sozinho); longe da ilha (islandAlpha).
+				wantBoost = (not islNow or islNow >= 1000)
+			else
+				wantBoost = (not islNow or islNow >= 1000) and lastSpdWin < 135
+			end
 			if wantBoost and not boostDown then
 				sendKey("LeftShift", true)
 				boostDown = true
@@ -4897,6 +4928,7 @@ local function driveBoatTo(targetPos, timeoutSec)
 end
 
 local function leaveBoat()
+	releaseHover()
 	local h = hum()
 	if not h or not h.Sit then
 		log("BOAT leaveBoat: not sitting, nothing to do")
