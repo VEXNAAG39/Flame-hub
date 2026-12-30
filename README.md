@@ -4174,6 +4174,11 @@ do
 	end)
 	if ok and type(mod) == "table" and type(mod.build) == "function" then
 		AbilityModel = mod
+	else
+		-- PATCH: 2026-12-30 (revisão puzzle) falha de require NÃO é silenciosa:
+		-- sem este log, o fallback parecia "Model.build falhou" quando o
+		-- módulo sequer carregou.
+		log("Puzzle: require AbilityTree.Model falhou (" .. tostring(mod) .. ") — fallback Slots do _core ativo.")
 	end
 end
 
@@ -4300,6 +4305,15 @@ local function moveTo(targetPos, speed)
 			if dist > 25 and dist > lastSegDist - 1 then
 				stallSegs = stallSegs + 1
 				if stallSegs >= 8 then
+					-- PATCH: 2026-12-30 (rework2) perto do alvo (<=120), snap final
+					-- em vez de abortar: rubberband submerso segurava dist=75
+					-- (log 11:20:41) e a viagem boa morria no fim.
+					if dist <= 120 then
+						log(("moveTo snap final dist=%d alvo=%s"):format(math.floor(dist), tostring(targetPos)))
+						a.CFrame = CFrame.new(targetPos)
+						root.CFrame = CFrame.new(targetPos)
+						break
+					end
 					log(("moveTo stall abort: dist=%d alvo=%s"):format(math.floor(dist), tostring(targetPos)))
 					return
 				end
@@ -4383,16 +4397,64 @@ local function holdPosition(cf)
 	end
 end
 
+-- PATCH: 2026-12-30 (bringmob) estado do bring consolidado em UMA tabela
+-- (limite de 200 registradores locais do chunk Luau: 8 locals novos
+-- estouraram). hold do mob trazido = BodyVelocity zero (bf_dnv.lua:575-582),
+-- liberado junto com o hover para nao deixar mob preso flutuando.
+local Bring = { holdPart = nil, holdBv = nil, holdHum = nil, tween = nil, denyAt = 0, okEnemy = nil, okAt = 0, simAt = 0, orgWS = nil, orgJP = nil, orgCC = nil }
+
+function Bring.release()
+	-- PATCH: 2026-12-30 (bringmob revisao) cancela tween em voo: sem isso o
+	-- HRP de um mob ja liberado continuava sendo movido por ate 0,5s.
+	if Bring.tween then
+		pcall(function()
+			Bring.tween:Cancel()
+		end)
+		Bring.tween = nil
+	end
+	if Bring.holdBv then
+		pcall(function()
+			Bring.holdBv:Destroy()
+		end)
+	end
+	-- PATCH: 2026-12-30 (bringmob) restaura o mob ao soltar o hold: sem isso
+	-- um mob abandonado (alvo trocado/fora de alcance) ficava congelado para
+	-- sempre com WalkSpeed=0 e CanCollide=false.
+	if Bring.holdHum then
+		pcall(function()
+			if Bring.orgWS then
+				Bring.holdHum.WalkSpeed = Bring.orgWS
+			end
+			if Bring.orgJP then
+				Bring.holdHum.JumpPower = Bring.orgJP
+			end
+		end)
+	end
+	if Bring.holdPart and Bring.orgCC ~= nil then
+		pcall(function()
+			Bring.holdPart.CanCollide = Bring.orgCC
+		end)
+	end
+	Bring.holdPart, Bring.holdBv, Bring.holdHum = nil, nil, nil
+	Bring.orgWS, Bring.orgJP, Bring.orgCC = nil, nil, nil
+end
+
 local function releaseHover()
 	HoverHold = false
 	Moving = false
+	Bring.release()
 end
 
 local function hoverCFrame(epos, fromPos, hoverY)
 	local back = fromPos - epos
 	back = Vector3.new(back.X, 0, back.Z)
 	if back.Magnitude < 0.01 then
-		back = Vector3.new(0, 0, 6)
+		-- PATCH: 2026-12-30 (bringmob) mob ja puxado para a vertical do player:
+		-- mantem o XZ atual e olha para o mob. O fallback (0,0,6) somava +6
+		-- studs em +Z a cada hit — player e mob derivando juntos quando o
+		-- bring dava certo (bug latente que so aparecia com bring ativo).
+		local stay = Vector3.new(fromPos.X, epos.Y + hoverY, fromPos.Z)
+		return CFrame.lookAt(stay, epos, Vector3.new(0, 0, -1))
 	end
 	local hoverPos = epos + back.Unit * 6 + Vector3.new(0, hoverY, 0)
 	return CFrame.lookAt(hoverPos, epos, Vector3.new(0, 0, -1))
@@ -5681,41 +5743,106 @@ local function equippedVariantInfo(view)
 	end
 	local ids = {}
 	local equippedId, equippedToken
-	if type(view.Variants) == "table" then
-		for id, v in pairs(view.Variants) do
-			ids[#ids + 1] = tostring(id)
-			if type(v) == "table" and v.Equipped == true then
-				equippedId = tostring(v.Id or id)
-				equippedToken = variantOfText(tostring(v.Id or id)) or variantOfText(tostring(id)) or variantOfText(tostring(v.Name or ""))
+	-- PATCH: 2026-12-30 (revisão puzzle) multi-slot: cada slot pode ter sua
+	-- Variant equipada; coletar todas em vez de sobrescrever token/id.
+	local equippedIds, equippedTokens = {}, {}
+	local function scanVariant(v)
+		if type(v) ~= "table" or v.Id == nil then
+			return
+		end
+		ids[#ids + 1] = tostring(v.Id)
+		if v.Equipped == true then
+			if not equippedId then
+				equippedId = tostring(v.Id)
+			end
+			equippedIds[#equippedIds + 1] = tostring(v.Id)
+			local tok = variantOfText(tostring(v.Id)) or variantOfText(tostring(v.DisplayName or v.Name or ""))
+			if tok and not equippedTokens[tok] then
+				equippedTokens[tok] = true
+				if not equippedToken then
+					equippedToken = tok
+				end
 			end
 		end
 	end
+	-- PATCH: 2026-12-30 (puzzle schema) View oficial = Slots[].Variants[]
+	-- (Fixtures fruit()/slotView + Draft.build iteram Slots); Variants no
+	-- topo era chute antigo e nunca casava com o View do servidor.
+	if type(view.Slots) == "table" then
+		for _, slot in ipairs(view.Slots) do
+			if type(slot) == "table" and type(slot.Variants) == "table" then
+				for _, v in ipairs(slot.Variants) do
+					scanVariant(v)
+				end
+			end
+		end
+	end
+	if type(view.Variants) == "table" then
+		for id, v in pairs(view.Variants) do
+			if type(v) == "table" and v.Id == nil then
+				v = { Id = id, Equipped = v.Equipped, Name = v.Name, DisplayName = v.DisplayName }
+			end
+			scanVariant(v)
+		end
+	end
 	table.sort(ids)
-	local token = equippedToken or variantOfText(view.VariantId) or variantOfText(view.Name) or variantOfText(view.SlotId)
+	-- PATCH: 2026-12-30 (revisão puzzle r2) Tool pode codificar a variante
+	-- (ex.: "DragonWest") quando Ids/DisplayName não têm o token.
+	local token = equippedToken or variantOfText(view.Tool) or variantOfText(view.VariantId) or variantOfText(view.ToolDisplayName) or variantOfText(view.Name) or variantOfText(view.SlotId)
 	local fallbackId = type(view.VariantId) == "string" and view.VariantId or nil
-	return token, equippedId or fallbackId, ids
+	return token, equippedId or fallbackId, ids, equippedIds
 end
 
 local function fruitDisplayName(tool, view)
 	local base
-	if type(view) == "table" and (view.Name or view.Tool) then
-		base = tostring(view.Name or view.Tool)
+	if type(view) == "table" and (view.ToolDisplayName or view.Name or view.Tool) then
+		-- PATCH: 2026-12-30 (puzzle schema) campo oficial é ToolDisplayName
+		-- (Model.build: Name = View.ToolDisplayName or GetFruitName(Tool)).
+		base = tostring(view.ToolDisplayName or view.Name or view.Tool)
 	elseif tool then
 		base = tool.Name
 	else
 		base = "?"
 	end
-	local token
+	local token, _, ids, equippedIds
 	if type(view) == "table" then
-		token = equippedVariantInfo(view)
+		token, _, ids, equippedIds = equippedVariantInfo(view)
 	end
 	if not token and tool then
 		token = toolVariant(tool)
 	end
 	if token and not variantOfText(base) then
-		base = base .. " (" .. token .. ")"
+		-- PATCH: 2026-12-30 (revisão puzzle) slots distintos podem estar em
+		-- variantes distintas: mostrar todas as equipadas ("West/East").
+		local dispToken = token
+		if equippedIds and #equippedIds > 1 then
+			local seenT, partsT = {}, {}
+			for _, eid in ipairs(equippedIds) do
+				local tk = variantOfText(eid)
+				if tk and not seenT[tk] then
+					seenT[tk] = true
+					partsT[#partsT + 1] = tk
+				end
+			end
+			if #partsT > 1 then
+				dispToken = table.concat(partsT, "/")
+			end
+		end
+		base = base .. " (" .. dispToken .. ")"
 	elseif not token then
-		if type(view) == "table" and type(view.Variants) == "table" then
+		-- PATCH: 2026-12-30 (revisão puzzle) "não detectada" só quando o View
+		-- tem Variant com token West/East-like não resolvido; fruta sem
+		-- variante não ganha rótulo falso (vazava até pro notify de 100%).
+		local hasVariantToken = false
+		if ids then
+			for _, vid in ipairs(ids) do
+				if variantOfText(vid) then
+					hasVariantToken = true
+					break
+				end
+			end
+		end
+		if hasVariantToken then
 			base = base .. " (variante não detectada)"
 		elseif type(view) ~= "table" then
 			base = base .. " (nome físico da tool — variante liberada vem do servidor)"
@@ -5735,11 +5862,17 @@ local function identityDetail(tool, view)
 		parts[#parts + 1] = ("Variante(tool)=%s"):format(tostring(toolVariant(tool) or "não detectada"))
 	end
 	if type(view) == "table" then
-		local token, eqId, ids = equippedVariantInfo(view)
+		local token, eqId, ids, equippedIds = equippedVariantInfo(view)
 		parts[#parts + 1] = ("View.Tool=%s"):format(tostring(view.Tool or "?"))
-		parts[#parts + 1] = ("View.Name=%s"):format(tostring(view.Name or "?"))
+		parts[#parts + 1] = ("View.ToolDisplayName=%s"):format(tostring(view.ToolDisplayName or view.Name or "?"))
+		if type(view.Slots) == "table" then
+			parts[#parts + 1] = ("View.Slots=%d"):format(#view.Slots)
+		end
 		parts[#parts + 1] = ("View.Current=%s"):format(tostring(view.Current))
 		parts[#parts + 1] = ("Variante equipada=%s"):format(tostring(token or "não detectada") .. (eqId and (" (" .. eqId .. ")") or ""))
+		if equippedIds and #equippedIds > 0 then
+			parts[#parts + 1] = ("Variantes equipadas=[%s]"):format(table.concat(equippedIds, ", "))
+		end
 		if #ids > 0 then
 			parts[#parts + 1] = ("Variantes do servidor=[%s]"):format(table.concat(ids, ", "))
 		end
@@ -5874,6 +6007,262 @@ do
 	end
 end
 
+-- PATCH: 2026-12-30 (revisão puzzle) espelho de Status.isFormPurchase:
+-- nível Reached de compra de Form vira "Unlocked" (ação oficial nil, sem
+-- EquipLevel) e tem Requirements limpos. Query idêntica à do decompile;
+-- sem ItemConfig no cliente, retorna false (comportamento anterior).
+local FormPurchaseQueried = false
+local ItemConfigMod = nil
+local function isFormPurchase(levelId)
+	if not FormPurchaseQueried then
+		FormPurchaseQueried = true
+		local ok, mod = pcall(function()
+			return require(ReplicatedStorage.ItemConfig)
+		end)
+		if ok and type(mod) == "table" and type(mod.Query) == "table" and type(mod.Query.select) == "function" then
+			ItemConfigMod = mod
+		end
+	end
+	if not ItemConfigMod then
+		return false
+	end
+	local ok, hits = pcall(ItemConfigMod.Query.select, {
+		Index = { IdType = "Form" },
+		Form = { TreeLevel = levelId },
+	})
+	return ok and type(hits) == "table" and #hits > 0
+end
+
+-- PATCH: 2026-12-30 (puzzle schema) espelho de Draft.build + Status.resolve
+-- do próprio jogo (ReplicatedStorage.React.Components.AbilityTree.Model):
+-- View.Slots[].Variants[].Levels[]; nível UnlocksVariant não vira nó Level
+-- (carrega no nó da Variant); predecessor é Index-1 na mesma Variant;
+-- Status Available respeita Unlockable do servidor quando presente;
+-- Shards via Shards.held(balances, kind, Tool) com chave "Cor:Fruta".
+local function buildFallbackSlots(view, shards, frags)
+	local nodes = {}
+	local levelById, variantById = {}, {}
+
+	local function shardHeld(name)
+		if ShardsMod then
+			local ok, v = pcall(ShardsMod.held, shards, name, view.Tool)
+			if ok and type(v) == "number" and v > 0 then
+				return v
+			end
+		end
+		if shards then
+			if type(shards[name]) == "number" then
+				return shards[name]
+			end
+			local fruitName = view.ToolDisplayName or view.Name
+			if fruitName and type(shards[name .. ":" .. fruitName]) == "number" then
+				return shards[name .. ":" .. fruitName]
+			end
+		end
+		return 0
+	end
+
+	local function stripTool(id)
+		if type(id) == "string" and view.Tool then
+			local p = view.Tool .. "."
+			if string.sub(id, 1, #p) == p then
+				return string.sub(id, #p + 1)
+			end
+		end
+		return id
+	end
+
+	for _, slot in ipairs(view.Slots) do
+		if type(slot) == "table" and type(slot.Variants) == "table" then
+			for _, v in ipairs(slot.Variants) do
+				if type(v) == "table" and v.Id ~= nil then
+					variantById[v.Id] = v
+					for _, lv in ipairs(v.Levels or {}) do
+						if type(lv) == "table" and lv.Id ~= nil then
+							levelById[lv.Id] = lv
+						end
+					end
+				end
+			end
+		end
+	end
+
+	-- PATCH: 2026-12-30 (revisão puzzle) SEM req Node de posse da própria
+	-- Variant: o oficial não tem esse req (Status.resolveLevel) e ele travava
+	-- o carrier UnlocksVariant (a posse só viria do nível que ela bloqueia).
+	-- Espelho Status: req Node só quando o alvo existe no View, com dedup;
+	-- EarlierIds entra marcado Earlier (informativo, não trava farm).
+	local function baseReqs(lv, variant, prevList)
+		local req = lv.Requires or {}
+		local requirements = {}
+		local seenNode = {}
+		local function nodeReq(id, name, met, earlier)
+			local key = tostring(id)
+			if seenNode[key] then
+				return
+			end
+			seenNode[key] = true
+			requirements[#requirements + 1] = { Kind = "Node", Id = id, Name = name, Current = met and 1 or 0, Needed = 1, Met = met, Earlier = earlier or nil }
+		end
+		-- PATCH: 2026-12-30 (revisão puzzle r2) um req por nível com Index-1
+		-- (oficial acumula u27 em todos; dedup só por id igual via nodeReq).
+		for _, prevLv in ipairs(prevList or {}) do
+			nodeReq(stripTool(prevLv.Id), prevLv.DisplayName or prevLv.Id, prevLv.Reached == true)
+		end
+		for _, id in ipairs(req.LevelIds or req.Levels or {}) do
+			local target = levelById[id]
+			if target then
+				nodeReq(stripTool(id), target.DisplayName or id, target.Reached == true)
+			end
+		end
+		for _, vid in ipairs(req.VariantIds or req.Variants or {}) do
+			local vv = variantById[vid]
+			if vv then
+				nodeReq(vid, vv.DisplayName or vid, vv.Owned == true)
+			end
+		end
+		for _, id in ipairs(req.EarlierIds or {}) do
+			local target = levelById[id]
+			if target then
+				nodeReq(stripTool(id), target.DisplayName or id, false, true)
+			end
+		end
+		if req.Mastery then
+			requirements[#requirements + 1] = { Kind = "Mastery", Current = view.Mastery or 0, Needed = req.Mastery, Met = (view.Mastery or 0) >= req.Mastery }
+		end
+		for _, q in ipairs(req.Quests or {}) do
+			requirements[#requirements + 1] = { Kind = "Quest", Name = q.Text, Current = q.Current or 0, Needed = q.Needed or 0, Met = (q.Current or 0) >= (q.Needed or 0) }
+		end
+		if req.Fragments then
+			requirements[#requirements + 1] = { Kind = "Fragments", Current = frags or 0, Needed = req.Fragments, Met = (frags or 0) >= req.Fragments }
+		end
+		for _, m in ipairs(req.Materials or {}) do
+			requirements[#requirements + 1] = { Kind = "Material", Name = m.Name, Current = m.Current or 0, Needed = m.Needed or 0, Met = (m.Current or 0) >= (m.Needed or 0) }
+		end
+		for name, need in pairs(req.Shards or {}) do
+			if type(need) == "number" and need > 0 then
+				local cur = shardHeld(name)
+				requirements[#requirements + 1] = { Kind = "Shards", Shard = name, Current = cur, Needed = need, Met = cur >= need }
+			end
+		end
+		return requirements
+	end
+
+	local function statusOf(lv, requirements)
+		if lv.Reached then
+			-- PATCH: 2026-12-30 (revisão puzzle) espelho Status:323-327:
+			-- form purchase ⇒ "Unlocked"; Reached ⇒ Requirements limpos.
+			if isFormPurchase(lv.Id) then
+				return "Unlocked"
+			end
+			return lv.Equipped and "Equipped" or "Owned"
+		end
+		if lv.Unlockable ~= nil then
+			return lv.Unlockable and "Available" or "Locked"
+		end
+		for _, r in ipairs(requirements) do
+			if r.Met ~= true then
+				return "Locked"
+			end
+		end
+		return "Available"
+	end
+
+	for _, slot in ipairs(view.Slots) do
+		if type(slot) == "table" and type(slot.Variants) == "table" then
+			local defaultVariant = nil
+			for _, v in ipairs(slot.Variants) do
+				if v.Id == slot.Default then
+					defaultVariant = v
+					break
+				end
+			end
+			if not defaultVariant then
+				defaultVariant = slot.Variants[1]
+			end
+			for _, v in ipairs(slot.Variants) do
+				if type(v) == "table" and v.Id ~= nil then
+					local sorted = {}
+					for _, lv in ipairs(v.Levels or {}) do
+						if type(lv) == "table" and lv.Id ~= nil then
+							sorted[#sorted + 1] = lv
+						end
+					end
+					table.sort(sorted, function(a, b)
+						return (a.Index or 0) < (b.Index or 0)
+					end)
+					local carrier = nil
+					for _, lv in ipairs(sorted) do
+						-- PATCH: 2026-12-30 (revisão puzzle) predecessor busca
+						-- qualquer nível da Variant com Index-1 (Status:162-181),
+						-- não só o anterior na ordem sortada.
+						local prevForThis = {}
+						if type(lv.Index) == "number" then
+							for _, cand in ipairs(sorted) do
+								if cand.Index == lv.Index - 1 then
+									prevForThis[#prevForThis + 1] = cand
+								end
+							end
+						end
+						local reqs = baseReqs(lv, v, prevForThis)
+						if lv.Reached then
+							reqs = {}
+						end
+						if lv.UnlocksVariant then
+							-- Draft: nível UnlocksVariant não cria nó Level;
+							-- o nó da Variant carrega LevelId/Option dele.
+							if carrier then
+								carrier.LevelId = lv.Id
+								carrier.Option = lv.Option
+								carrier.Requirements = reqs
+								carrier.Status = statusOf(lv, reqs)
+								carrier.Index = lv.Index or carrier.Index
+							else
+								carrier = {
+									Id = stripTool(v.Id),
+									LevelId = lv.Id,
+									Role = "Variant",
+									Name = v.DisplayName or lv.DisplayName,
+									Description = lv.Description,
+									Option = lv.Option,
+									Index = lv.Index or 0,
+									Status = statusOf(lv, reqs),
+									Requirements = reqs,
+									Raw = lv.Requires or {},
+									SlotId = slot.Id,
+									VariantId = v.Id,
+									IsRaidLocked = false,
+									DisplayOnly = v.DisplayOnly == true,
+								}
+								nodes[#nodes + 1] = carrier
+							end
+						else
+							nodes[#nodes + 1] = {
+								Id = stripTool(lv.Id),
+								LevelId = lv.Id,
+								Role = "Level",
+								Name = lv.DisplayName,
+								Description = lv.Description,
+								Option = lv.Option,
+								Index = lv.Index or 0,
+								Status = statusOf(lv, reqs),
+								Requirements = reqs,
+								Raw = lv.Requires or {},
+								SlotId = slot.Id,
+								VariantId = v.Id,
+								IsRaidLocked = false,
+								DisplayOnly = (lv.DisplayOnly == true) or (v.DisplayOnly == true),
+							}
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return { Tool = view.Tool, Name = view.ToolDisplayName or view.Name, Mastery = view.Mastery, Nodes = nodes }
+end
+
 local function buildFallback(view, shards, frags)
 	local nodes = {}
 	local byId = {}
@@ -5886,7 +6275,18 @@ local function buildFallback(view, shards, frags)
 				return v
 			end
 		end
-		return shards and shards[name] or 0
+		-- PATCH: 2026-12-30 (revisão puzzle) legado lê também a chave
+		-- "Cor:Fruta", igual ao fallback Slots.
+		if shards then
+			if type(shards[name]) == "number" then
+				return shards[name]
+			end
+			local fruitName = view.ToolDisplayName or view.Name
+			if fruitName and type(shards[name .. ":" .. fruitName]) == "number" then
+				return shards[name .. ":" .. fruitName]
+			end
+		end
+		return 0
 	end
 
 	local function addLevel(lv)
@@ -5897,6 +6297,9 @@ local function buildFallback(view, shards, frags)
 		local status = "Locked"
 		if lv.Reached then
 			status = lv.Equipped and "Equipped" or "Owned"
+		elseif lv.Unlockable ~= nil then
+			-- PATCH: 2026-12-30 (revisão puzzle) legado honra Unlockable.
+			status = lv.Unlockable and "Available" or "Locked"
 		end
 		local requirements = {}
 		if req.Mastery then
@@ -5926,6 +6329,7 @@ local function buildFallback(view, shards, frags)
 			Status = status,
 			Requirements = requirements,
 			Raw = req,
+			Unlockable = lv.Unlockable,
 			IsRaidLocked = false,
 			DisplayOnly = lv.DisplayOnly == true,
 		}
@@ -5971,7 +6375,9 @@ local function buildFallback(view, shards, frags)
 		if type(raw.EarlierIds) == "table" and #raw.EarlierIds > 0 then
 			ready = false
 		end
-		if n.Status == "Locked" and ready then
+		-- PATCH: 2026-12-30 (revisão puzzle r2) Unlockable=false do servidor
+		-- nunca é promovido a Available pelos reqs locais.
+		if n.Status == "Locked" and ready and n.Unlockable ~= false then
 			for _, r in ipairs(n.Requirements) do
 				if not reqMet(r) then
 					ready = false
@@ -5990,6 +6396,9 @@ local function buildFallback(view, shards, frags)
 	return { Tool = view.Tool, Name = view.Name, Mastery = view.Mastery, Nodes = nodes }
 end
 
+-- PATCH: 2026-12-30 (revisão puzzle) latch por fruta (antes: um único
+-- booleano global silenciava falhas de todas as frutas seguintes).
+local buildFallbackWarned = {}
 local function buildModel(view, extras)
 	local shards, frags = readBalances()
 	if AbilityModel then
@@ -6000,8 +6409,69 @@ local function buildModel(view, extras)
 			Shards = shards,
 		})
 		if ok and type(model) == "table" and type(model.Nodes) == "table" then
-			return model
+			local hasLevel = false
+			for _, n in ipairs(model.Nodes) do
+				if n.Role == "Level" then
+					hasLevel = true
+					break
+				end
+			end
+			if hasLevel then
+				-- PATCH: 2026-12-30 (revisão puzzle r2) modelo oficial não marca
+				-- os reqs EarlierIds do jogo; anotar por LevelId a partir do
+				-- View p/ o firstCandidate não bloquear o farm por eles.
+				if type(view.Slots) == "table" then
+					local earlierByLevel = {}
+					for _, slot in ipairs(view.Slots) do
+						if type(slot) == "table" and type(slot.Variants) == "table" then
+							for _, v in ipairs(slot.Variants) do
+								if type(v) == "table" then
+									for _, lv in ipairs(v.Levels or {}) do
+										local eids = type(lv) == "table" and lv.Requires and lv.Requires.EarlierIds
+										if type(lv) == "table" and lv.Id ~= nil and type(eids) == "table" and #eids > 0 then
+											local s = {}
+											for _, eid in ipairs(eids) do
+												local nid = eid
+												if type(eid) == "string" and view.Tool and string.sub(eid, 1, #view.Tool + 1) == view.Tool .. "." then
+													nid = string.sub(eid, #view.Tool + 2)
+												end
+												s[tostring(nid)] = true
+											end
+											earlierByLevel[lv.Id] = s
+										end
+									end
+								end
+							end
+						end
+					end
+					for _, n in ipairs(model.Nodes) do
+						local s = n.LevelId ~= nil and earlierByLevel[n.LevelId]
+						if s then
+							for _, r in ipairs(n.Requirements or {}) do
+								if r.Kind == "Node" and r.Met == false and s[tostring(r.Id)] then
+									r.Earlier = true
+								end
+							end
+						end
+					end
+				end
+				return model
+			end
+			if not buildFallbackWarned[tostring(view.Tool)] then
+				buildFallbackWarned[tostring(view.Tool)] = true
+				log("Puzzle: Model.build do jogo sem nós Level — usando fallback Slots. View.Tool=" .. tostring(view.Tool))
+			end
+		elseif not buildFallbackWarned[tostring(view.Tool)] then
+			-- PATCH: 2026-12-30 (puzzle schema) motivo do fallback vai pro
+			-- log uma única vez por fruta (antes: falha silenciosa).
+			buildFallbackWarned[tostring(view.Tool)] = true
+			log("Puzzle: Model.build do jogo falhou (" .. tostring(model) .. ") — usando fallback Slots. View.Tool=" .. tostring(view.Tool))
 		end
+	end
+	-- PATCH: 2026-12-30 (puzzle schema) View oficial usa Slots; o fallback
+	-- antigo (Variants/Levels no topo) fica só como legado p/ shape raro.
+	if type(view.Slots) == "table" and #view.Slots > 0 then
+		return buildFallbackSlots(view, shards, frags)
 	end
 	return buildFallback(view, shards, frags)
 end
@@ -6189,6 +6659,21 @@ local function returnFromSubmerged(targetPos)
 	if root0.Position.Y > -200 then
 		return true
 	end
+	-- PATCH: 2026-12-30 (rework2) superficie ESTAVEL: duas amostras a 1,2s
+	-- acima de -200 (amostra unica Y=-1 do LeaveAbnormally era transito e o
+	-- openSession loopava resetando — log 11:23:09-16). Dentro desta funcao:
+	-- os 3 usos sao daqui (review: versao anterior caiu em travelSubmerged).
+	local function stableSurfaced()
+		for _ = 1, 2 do
+			local rS = hrp()
+			if not rS or rS.Position.Y <= -200 then
+				return false
+			end
+			task.wait(1.2)
+		end
+		local rS = hrp()
+		return rS ~= nil and rS.Position.Y > -200
+	end
 	-- PATCH: 2026-12-30 saida submersa espelha a entrada (travelSubmerged):
 	-- decompile SubmarineTransportationController.InitializeNPC registra
 	-- "Submarine Worker2" e OpenPortalMenu so roda dentro do dialogo
@@ -6197,22 +6682,36 @@ local function returnFromSubmerged(targetPos)
 	-- preso na ilha submersa). Fallback oficial p/ preso: "LeaveAbnormally"
 	-- no mesmo remote (SubmergedIslandController.RequestLeaveIslandAbnormally).
 	local workerPos, workerName, workerModel = nil, "Submarine Worker2", nil
-	for _, folder in ipairs({ Workspace:FindFirstChild("NPCs"), ReplicatedStorage:FindFirstChild("NPCs") }) do
-		if folder and not workerPos then
-			for _, m in ipairs(folder:GetChildren()) do
-				if string.find(string.lower(m.Name), "submarine worker2", 1, true) then
-					local ok, cf = pcall(function()
-						return m:GetPivot()
-					end)
-					if ok and cf.Position.Y < -100 then
-						workerPos = cf.Position
-						workerName = m.Name
-						workerModel = m
-						break
+	-- PATCH: 2026-12-30 (rework2) busca por DESCENDENTES com nome generico
+	-- (modelo pode nao ser filho direto / nome com espaco / streaming atrasado
+	-- — log 11:23:07 workerModel=false com o jogador a 5 studs do coord).
+	local function findWorker2()
+		local seenNames = {}
+		for _, folder in ipairs({ Workspace:FindFirstChild("NPCs"), ReplicatedStorage:FindFirstChild("NPCs") }) do
+			if folder then
+				for _, m in ipairs(folder:GetDescendants()) do
+					if string.find(string.lower(m.Name), "submarine worker", 1, true) then
+						if #seenNames < 8 then
+							table.insert(seenNames, m:GetFullName())
+						end
+						local ok, cf = pcall(function()
+							return m:GetPivot()
+						end)
+						if ok and cf.Position.Y < -100 then
+							return cf.Position, m.Name, m
+						end
 					end
 				end
 			end
 		end
+		if #seenNames > 0 then
+			log("SUBMARINE return candidatos worker rejeitados (Y): " .. table.concat(seenNames, ", "))
+		end
+		return nil, nil, nil
+	end
+	local wPos0, wName0, wModel0 = findWorker2()
+	if wModel0 then
+		workerPos, workerName, workerModel = wPos0, wName0, wModel0
 	end
 	if not workerPos then
 		workerPos = Vector3.new(11427.92, -2156.36, 9726.24)
@@ -6223,6 +6722,28 @@ local function returnFromSubmerged(targetPos)
 		arrivedW = moveTo(workerPos + Vector3.new(0, 6, 0))
 	end
 	task.wait(0.5)
+	if not workerModel then
+		-- PATCH: 2026-12-30 (rework2) retry pos-chegada com espera (3 tentativas
+		-- a 1s): o modelo pode replicar/carregar durante a viagem (o cliente
+		-- oficial espera com WaitForChild, nao faz snapshot unico).
+		for _try = 1, 3 do
+			if workerModel or Run.stop or FarmStop.stop then
+				break
+			end
+			local wPos2, wName2, wModel2 = findWorker2()
+			if wModel2 then
+				workerPos, workerName, workerModel = wPos2, wName2, wModel2
+				log(("SUBMARINE return worker achado pos-chegada %s"):format(tostring(workerName)))
+				local rWp = hrp()
+				if rWp and (wPos2 - rWp.Position).Magnitude > 60 then
+					moveToStepped(wPos2 + Vector3.new(0, 6, 0))
+					task.wait(0.3)
+				end
+				break
+			end
+			task.wait(1)
+		end
+	end
 	local rW = hrp()
 	local distW = rW and (workerPos - rW.Position).Magnitude or 9999
 	log(("SUBMARINE return worker arrived=%s dist=%d"):format(tostring(arrivedW), math.floor(distW)))
@@ -6279,7 +6800,7 @@ local function returnFromSubmerged(targetPos)
 				end
 				-- PATCH: 2026-12-30 (revisao3) clique enviado != registrado:
 				-- 6s de prova rapida; sem superficie, fallback direto ja aqui.
-				if clickedDest and waitSurfaced(6) then
+				if clickedDest and waitSurfaced(6) and stableSurfaced() then
 					log("SUBMARINE return surfaced via GUI destino=" .. tostring(best.Name))
 					task.wait(0.8)
 					return true
@@ -6291,7 +6812,7 @@ local function returnFromSubmerged(targetPos)
 					return RF_SubmarineTransportation:InvokeServer("InitiateTeleport", best)
 				end)
 				log(("SUBMARINE return InitiateTeleport(direto) ok=%s type=%s res=%s"):format(tostring(okT), tostring(type(resT)), tostring(resT)))
-				if waitSurfaced(20) then
+				if waitSurfaced(20) and stableSurfaced() then
 					log("SUBMARINE return surfaced via direto destino=" .. tostring(best.Name))
 					task.wait(0.8)
 					return true
@@ -6332,9 +6853,9 @@ local function returnFromSubmerged(targetPos)
 	local surfaced2 = rEnd2 ~= nil and rEnd2.Position.Y > -200
 	log(("SUBMARINE return LeaveAbnormally surfaced=%s Y=%s"):format(tostring(surfaced2), tostring(rEnd2 and math.floor(rEnd2.Position.Y) or -9999)))
 	if surfaced2 then
-		task.wait(0.8)
+		return stableSurfaced()
 	end
-	return surfaced2
+	return false
 end
 
 local function clickDialogueAbilities()
@@ -6373,6 +6894,7 @@ local function openSession()
 
 	Panel.action("Localizando NPC " .. CFG.NPC .. "...")
 	local returnTried, resetTried = false, false
+	local portalCycles = 0
 	local npc
 	for _ = 1, 20 do
 		if Run.stop then
@@ -6387,6 +6909,7 @@ local function openSession()
 		if ref and root and root.Position.Y < -200 then
 			if not returnTried then
 				returnTried = true
+				portalCycles = portalCycles + 1
 				Panel.action("Ilha subaquática detectada — voltando ao mundo normal pelo Submarine Worker2...")
 				returnFromSubmerged(ref)
 			elseif not resetTried then
@@ -6401,6 +6924,13 @@ local function openSession()
 				end
 				task.wait(3)
 			else
+				-- PATCH: 2026-12-30 (rework2) teto de ciclos de portal: antes o
+				-- loop queimava 20 iteracoes x ~30s resetando em ciclo infinito.
+				if portalCycles >= 3 then
+					log("OPENSESSION submerged: 3 ciclos de portal sem sair — desistindo desta sessao")
+					Panel.action("Não consegui sair da ilha submersa — tente de novo em alguns segundos.")
+					return false
+				end
 				Panel.action("Ainda submerso — tentando voltar pelo portal de novo...")
 				returnTried = false
 			end
@@ -6423,6 +6953,12 @@ local function openSession()
 			OnTalkToNPC:FireServer(npc)
 		end)
 		sleepRand(0.55, 0.9)
+		-- PATCH: 2026-12-30 (rework2) fluxo oficial: opcao "Abilities" do
+		-- dialogo abre a arvore (DialoguesList -> AbilityConfigurator.openLegacy);
+		-- clicar antes do invoke direto reproduz a sessao que o servidor espera.
+		if Panel.clickGuiText("abilities", 3, "scientist-abilities") then
+			sleepRand(0.8, 1.3)
+		end
 	end
 
 	Panel.action("Abrindo a Árvore de Habilidades...")
@@ -6797,24 +7333,122 @@ local SEA_ZONES = {
 	Vector3.new(-44542, 35, -1245),
 }
 
-local function bringMobTo(enemy)
-	if not enemy or not enemy:IsA("Model") then
+-- PATCH: 2026-12-30 (bringmob) achado da busca decompile+opensources+changelog:
+-- o jogo NAO expoe remote de pull (decompile 6573 fontes: nenhum BringMob/pull;
+-- RegisterHit so informa a parte atingida — CombatUtil:745/754). Todo bring
+-- real dos hubs e engenharia de rede do cliente: SimulationRadius gigante
+-- (bf_dnv.lua:562; Nousigi :4177) + escrever CFrame do HRP SO quando o cliente
+-- e o network owner (isnetworkowner: bf_dnv.lua:552-558,589; Kaitun :891).
+-- Sem ownership o servidor sobrescreve (rubberband/despawn = log 11:21).
+function Bring.simRadius(force)
+	if type(sethiddenproperty) ~= "function" then
 		return
+	end
+	local now = os.clock()
+	if not force and now - Bring.simAt < 0.5 then
+		return
+	end
+	Bring.simAt = now
+	pcall(function()
+		sethiddenproperty(LocalPlayer, "SimulationRadius", math.huge)
+	end)
+	pcall(function()
+		sethiddenproperty(LocalPlayer, "MaximumSimulationRadius", math.huge)
+	end)
+end
+
+function Bring.owns(part)
+	-- true = nosso; false = sabidamente do servidor/outro; nil = nao da p/ saber
+	if type(isnetworkowner) == "function" then
+		local ok, r = pcall(isnetworkowner, part)
+		-- PATCH: 2026-12-30 (bringmob revisao2) nil/erro cai no fallback;
+		-- qualquer nao-nil segue truthiness (paridade bf_dnv.lua:554).
+		if ok and r ~= nil then
+			return r and true or false
+		end
+	end
+	local ok, owner = pcall(function()
+		return part:GetNetworkOwner()
+	end)
+	if ok and typeof(owner) == "Instance" then
+		return owner == LocalPlayer
+	end
+	return nil
+end
+
+function Bring.hold(hrpE, humE)
+	-- PATCH: 2026-12-30 (bringmob revisao) guard exige o BV ainda parented
+	-- (o jogo pode remover o filho BodyVelocity); estado so e gravado depois
+	-- de cada passo ter dado certo, e falha libera tudo.
+	if Bring.holdPart == hrpE and Bring.holdBv and Bring.holdBv.Parent == hrpE then
+		Bring.holdHum = humE or Bring.holdHum
+		return true
+	end
+	Bring.release()
+	pcall(function()
+		Bring.orgWS = humE and humE.WalkSpeed or nil
+		Bring.orgJP = humE and humE.JumpPower or nil
+		Bring.orgCC = hrpE.CanCollide
+	end)
+	local okBv = pcall(function()
+		local b = Instance.new("BodyVelocity")
+		b.Name = "BodyVelocity"
+		b.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+		b.Velocity = Vector3.zero
+		b.Parent = hrpE
+		Bring.holdPart, Bring.holdBv = hrpE, b
+	end)
+	if not okBv or not Bring.holdBv then
+		Bring.release()
+		return false
+	end
+	Bring.holdHum = humE
+	return true
+end
+
+function Bring.bring(enemy)
+	if not enemy or not enemy:IsA("Model") then
+		return false
 	end
 	local parent = enemy.Parent
 	if parent and (parent.Name == "SeaBeasts" or parent.Name == "SeaEvents") then
-		return
+		return false
 	end
 	local humE = enemy:FindFirstChildOfClass("Humanoid")
 	local hrpE = enemy:FindFirstChild("HumanoidRootPart")
 	local rootP = hrp()
 	if not humE or not hrpE or not rootP or humE.Health <= 0 then
-		return
+		-- PATCH: 2026-12-30 (bringmob revisao) alvo morto/invalido solta o
+		-- hold que ainda apontar para ele (senao fica congelado ate o deadline).
+		if (hrpE and Bring.holdPart == hrpE) or (humE and Bring.holdHum == humE) then
+			Bring.release()
+		end
+		return false
+	end
+	Bring.simRadius(false)
+	local owned = Bring.owns(hrpE)
+	if owned == false or (owned == nil and rootP.Position.Y < -100) then
+		-- PATCH: 2026-12-30 (bringmob revisao) negado com hold ativo (ex.:
+		-- servidor retomou o ownership no meio do burst): solta o hold antes
+		-- de sair, senao o mob fica com BodyVelocity+WS0 ate o deadline.
+		if Bring.holdPart == hrpE or Bring.holdHum == humE then
+			Bring.release()
+		end
+		-- dono e o servidor (ou indeterminado submerso): escrever CFrame so
+		-- causa rubberband/despawn — segue sem puxar.
+		local now = os.clock()
+		if now - Bring.denyAt > 10 then
+			Bring.denyAt = now
+			log(("bringMob negado (%s) %s — seguindo sem puxar"):format(owned == false and "owner servidor" or "owner indeterminado submerso", tostring(enemy.Name)))
+		end
+		return false
+	end
+	-- PATCH: 2026-12-30 (bringmob) hold ANTES de zerar WalkSpeed/CanCollide:
+	-- o hold guarda os valores originais para restaurar no release.
+	if not Bring.hold(hrpE, humE) then
+		return false
 	end
 	pcall(function()
-		if type(sethiddenproperty) == "function" then
-			sethiddenproperty(LocalPlayer, "SimulationRadius", math.huge)
-		end
 		humE.WalkSpeed = 0
 		humE.JumpPower = 0
 	end)
@@ -6827,10 +7461,22 @@ local function bringMobTo(enemy)
 	end)
 	local dest = Vector3.new(rootP.Position.X, hrpE.Position.Y, rootP.Position.Z)
 	local dist = (dest - hrpE.Position).Magnitude
+	if enemy ~= Bring.okEnemy or os.clock() - Bring.okAt > 15 then
+		Bring.okEnemy, Bring.okAt = enemy, os.clock()
+		log(("bringMob ok %s dist=%d owner=%s"):format(tostring(enemy.Name), math.floor(dist), tostring(owned)))
+	end
 	if dist > 4 and dist < 400 then
-		local tw = TweenService:Create(hrpE, TweenInfo.new(math.clamp(dist / 300, 0.08, 0.5), Enum.EasingStyle.Linear), { CFrame = CFrame.new(dest, Vector3.new(rootP.Position.X, hrpE.Position.Y, rootP.Position.Z)) })
+		if Bring.tween then
+			pcall(function()
+				Bring.tween:Cancel()
+			end)
+			Bring.tween = nil
+		end
+		local tw = TweenService:Create(hrpE, TweenInfo.new(math.clamp(dist / 300, 0.08, 0.5), Enum.EasingStyle.Linear), { CFrame = CFrame.new(dest) })
+		Bring.tween = tw
 		tw:Play()
 	end
+	return true
 end
 
 local function otherSpawnForMob(fromPos, mobName)
@@ -6875,6 +7521,10 @@ local function farmUntil(check, label, opts)
 	local descendFails = 0
 	local stuckPos, stuckAt = nil, 0
 	local antiPinLastAt = 0
+	-- PATCH: 2026-12-30 (bringmob) SimulationRadius ativo antes do 1o alvo.
+	if opts.bringMob then
+		Bring.simRadius(true)
+	end
 
 	while not Run.stop and not FarmStop.stop do
 		if os.clock() > deadline then
@@ -6885,6 +7535,9 @@ local function farmUntil(check, label, opts)
 			-- PATCH: 2026-12-30 (rework) morte zera o engajamento (hoverEnemy
 			-- velho nao pode guiar o burst pos-respawn).
 			hoverEnemy = nil
+			-- PATCH: 2026-12-30 (bringmob revisao) morte durante hold/hover:
+			-- solta anchor e BodyVelocity antes do respawn.
+			releaseHover()
 			Panel.action("Aguardando renascer...")
 			task.wait(1.5)
 			continue
@@ -6954,6 +7607,9 @@ local function farmUntil(check, label, opts)
 			end
 		end
 		if not enemy then
+			-- PATCH: 2026-12-30 (bringmob) sem alvo: solta o hold do mob
+			-- anterior (nao deixa mob congelado quando perde o alvo).
+			Bring.release()
 			if opts.sea then
 				if opts.boat and not boatTried then
 					boatTried = true
@@ -7001,7 +7657,8 @@ local function farmUntil(check, label, opts)
 				-- no XZ do spawn (>6000): perto no XZ mas acima de Y=-100 (camada
 				-- de transito) desce pelo ramo abaixo em vez de re-travel portal
 				-- em loop (log 09:32:10).
-				if spawn and spawn.Y < -100 and root.Position.Y > -100 and (Vector3.new(spawn.X, 0, spawn.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude > 6000 then
+				local xzRef = opts.huntPos or spawn
+				if spawn and spawn.Y < -100 and root.Position.Y > -100 and (Vector3.new(xzRef.X, 0, xzRef.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude > 6000 then
 					Panel.action(label .. " · spawn submerso mas jogador fora da ilha — nao entrando na agua...")
 					if opts.huntPos then
 						releaseHover()
@@ -7024,8 +7681,16 @@ local function farmUntil(check, label, opts)
 							descendFails = descendFails + 1
 						end
 						if descendFails >= 3 and opts.huntPos then
-							releaseHover()
-							return false, "needSubmerged"
+							-- PATCH: 2026-12-30 (rework2) ja no interior (Y<-1000):
+							-- portal nao resolve nada — reseta e segue cacando
+							-- (o loop de 2s do log 11:20-11:21).
+							local rDeep = hrp()
+							if rDeep and rDeep.Position.Y < -1000 then
+								descendFails = 0
+							else
+								releaseHover()
+								return false, "needSubmerged"
+							end
 						end
 					end
 				end
@@ -7054,6 +7719,19 @@ local function farmUntil(check, label, opts)
 		end
 		if enemy ~= hoverEnemy then
 			hoverEnemy = enemy
+			-- PATCH: 2026-12-30 (bringmob) troca de alvo: solta o hold do
+			-- mob anterior antes de engajar o novo.
+			Bring.release()
+			-- PATCH: 2026-12-30 (rework2) diagnostico de engage no log:
+			-- hp/dist por inimigo novo (discrimina morte vs despawn/leash).
+			do
+				local hpNow = nil
+				pcall(function()
+					local hE = enemy:FindFirstChildOfClass("Humanoid")
+					hpNow = hE and hE.Health
+				end)
+				log(("farmUntil engage %s hp=%s dist=%d"):format(enemy.Name, tostring(hpNow and math.floor(hpNow)), math.floor((epos - root.Position).Magnitude)))
+			end
 			hoverYStable = CFG.Hover + rand(0, 4)
 			if opts.hoverY then
 				hoverYStable = opts.hoverY + rand(0, 6)
@@ -7081,6 +7759,13 @@ local function farmUntil(check, label, opts)
 		local rootNow = hrp()
 		if eposNow and rootNow then
 			hoverCf = hoverCFrame(eposNow, rootNow.Position, hoverY)
+		end
+		-- PATCH: 2026-12-30 (rework2) viagem abortou longe (stall/surfaced):
+		-- nao burst no ar — re-engaja no proximo ciclo externo.
+		local rCheck = hrp()
+		if rCheck and (hoverCf.Position - rCheck.Position).Magnitude > 30 then
+			task.wait(0.15)
+			continue
 		end
 		-- PATCH: 2026-12-30 hold antes de dormir (antes: sleepRand com
 		-- Moving=false e HoverHold=false -> queda visivel a cada burst).
@@ -7112,8 +7797,12 @@ local function farmUntil(check, label, opts)
 					r2.CFrame = cf2
 				end
 			end
+			-- PATCH: 2026-12-30 (bringmob) quem decide e o ownership do HRP
+			-- (Bring.bring): owned=true funciona submerso; owned=false ou
+			-- indeterminado submerso sao negados la dentro. A regra por
+			-- profundidade do rework2 saiu.
 			if opts.bringMob then
-				bringMobTo(enemy)
+				Bring.bring(enemy)
 			end
 			if not fireHit(enemy, opts) then
 				break
@@ -7196,9 +7885,14 @@ local function firstCandidate(model)
 			local farmable, material
 			for _, r in ipairs(n.Requirements or {}) do
 				if not reqMet(r) then
+					-- PATCH: 2026-12-30 (revisão puzzle) Node "Earlier"
+					-- (EarlierIds do oficial, sempre Met=false) é informativo:
+					-- não trava o farm dos demais reqs deste nó.
 					if r.Kind == "Node" then
-						blocked = true
-						break
+						if not r.Earlier then
+							blocked = true
+							break
+						end
 					elseif r.Kind == "Quest" or r.Kind == "Mastery" then
 						farmable = farmable or r
 					else
@@ -7225,8 +7919,36 @@ local function firstCandidate(model)
 end
 
 local function availableNode(model)
+	-- PATCH: 2026-12-30 (revisão puzzle) Available é suficiente p/ UnlockLevel
+	-- (Status oficial: Available = Unlockable do servidor quando presente,
+	-- sem gate local de reqs; gate local anulava o sinal do servidor).
 	for _, n in ipairs(model.Nodes) do
-		if isLevelNode(n) and n.Status == "Available" and requirementsMet(n) then
+		if isLevelNode(n) and n.Status == "Available" then
+			return n
+		end
+	end
+	return nil
+end
+
+local function levelStatus(model, levelId)
+	if not model then
+		return nil
+	end
+	for _, n in ipairs(model.Nodes) do
+		if n.LevelId == levelId then
+			return n.Status
+		end
+	end
+	return nil
+end
+
+-- PATCH: 2026-12-30 (puzzle equip) Status.resolve: Owned -> ação "Equip"
+-- (inclusive Option="Evolve"). Antes, Owned era tratado como "pronto" e
+-- ficava sem equipar para sempre; o equip imediato pós-UnlockLevel também
+-- era cego (sem refresh). Agora equip é verificado no próximo refresh.
+local function equipCandidate(model)
+	for _, n in ipairs(model.Nodes) do
+		if n.Role == "Level" and n.LevelId ~= nil and n.Status == "Owned" and not n.DisplayOnly and not n.IsRaidLocked then
 			return n
 		end
 	end
@@ -7267,7 +7989,13 @@ local function modelDiagnostic(model, view, tool)
 		doneN, totalN = countLevels(model)
 	end
 	if not model or totalN == 0 then
-		return ("0 habilidades retornadas para %s. %s. Causas prováveis: View sem Levels/Variants para esta variante; sessão aberta para outra fruta/variante (Focus errado); servidor ainda não liberou a árvore para esta conta."):format(fruitDisplayName(tool, view), idTxt)
+		return ("0 habilidades retornadas para %s. %s. Causas prováveis: View sem Slots[].Variants[].Levels para esta variante; sessão aberta para outra fruta/variante (Focus errado); servidor ainda não liberou a árvore para esta conta."):format(fruitDisplayName(tool, view), idTxt)
+	end
+	-- PATCH: 2026-12-30 (revisão puzzle r2) mesmo gate do anúncio de 100%:
+	-- done>=total com Level Owned pendente NÃO é 100%, é "falta equipar".
+	local pendEquip = equipCandidate(model)
+	if doneN >= totalN and pendEquip then
+		return ("Progresso %d/%d. Todos desbloqueados, falta equipar: %s (%s). %s"):format(doneN, totalN, tostring(pendEquip.Name or pendEquip.LevelId), tostring(pendEquip.LevelId), idTxt)
 	end
 	if doneN >= totalN then
 		return ("%s já está 100%% (%d/%d). %s"):format(fruitDisplayName(tool, view), doneN, totalN, idTxt)
@@ -7739,6 +8467,23 @@ local function waitMaterials(tool, node, req)
 	if isShard then
 		return farmShards(tool, node, req, done)
 	end
+	if req.Kind == "Fragments" then
+		-- PATCH: 2026-12-30 (revisão puzzle) Fragments NÃO tem fonte dedicada
+		-- confirmada no decompile; ramo explícito farma entidades do mar
+		-- (seaany) rotulado como genérico, em vez de cair no material padrão
+		-- sem explicação. Se o log mostrar que não rende, trocar a fonte aqui.
+		Panel.action(("Farmando %s · fonte: mar genérico (entidades do mar; sem solver dedicado de fragments)"):format(reqLabel(req)))
+		log("Puzzle: req Fragments via farmUntil sea/seaany (fonte genérica não dedicada): " .. reqLabel(req))
+		return farmUntil(done, "Fragments (mar genérico)", {
+			checkEvery = 6,
+			burst = 1.6,
+			maxTime = 900,
+			sea = true,
+			targetKind = "seaany",
+			radius = 1800,
+			useMode = true,
+		})
+	end
 	local fonte
 	if mobs then
 		fonte = table.concat(mobs, "/")
@@ -7812,6 +8557,16 @@ local function runAutoPuzzle()
 	end
 
 	local view, model, refreshErr = refresh(tool)
+	-- PATCH: 2026-12-30 (puzzle rework) retry inicial com espera consciente
+	-- de cooldown (antes 1 falha transitoria matava a sessao inteira).
+	local initTries = 0
+	while not view and initTries < 5 and not Run.stop do
+		initTries = initTries + 1
+		local isCd0 = refreshErr ~= nil and string.find(string.lower(tostring(refreshErr)), "cooldown", 1, true) ~= nil
+		Panel.action(("Sincronizando com o servidor... (tentativa inicial %d/5) — %s"):format(initTries, tostring(refreshErr or "sem resposta")))
+		sleepRand(isCd0 and 3.0 or 1.2, isCd0 and 5.0 or 2.0)
+		view, model, refreshErr = refresh(tool)
+	end
 	if not view then
 		Panel.action("Não consigo ler a Árvore de Habilidades: " .. tostring(refreshErr or "sem detalhes do servidor"))
 		log("Diagnóstico: " .. identityDetail(tool, nil))
@@ -7842,6 +8597,8 @@ local function runAutoPuzzle()
 
 	local startClock = os.clock()
 	local refreshFails = 0
+	local unlockFails, unlockFailNode = 0, nil
+	local equipFails, equipFailNode = 0, nil
 	local allDone = false
 
 	while not Run.stop do
@@ -7857,6 +8614,15 @@ local function runAutoPuzzle()
 
 		view, model, refreshErr = refresh(tool)
 		if not view or not model then
+			-- PATCH: 2026-12-30 (puzzle rework) cooldown do servidor nao conta
+			-- como falha de sessao: espera maior sem reabrir o painel a toa.
+			local isCd = refreshErr ~= nil and string.find(string.lower(tostring(refreshErr)), "cooldown", 1, true) ~= nil
+			if isCd then
+				Panel.action("Servidor em cooldown (Fruits) — aguardando e tentando de novo...")
+				log("Diagnóstico (refresh cooldown): " .. tostring(refreshErr))
+				sleepRand(3.0, 5.0)
+				continue
+			end
 			refreshFails = refreshFails + 1
 			if refreshFails >= 3 then
 				refreshFails = 0
@@ -7876,25 +8642,100 @@ local function runAutoPuzzle()
 			break
 		end
 
+		local equipNode = equipCandidate(model)
+		if equipNode then
+			Panel.action("Equipando upgrade: " .. tostring(equipNode.Name or equipNode.LevelId) .. "...")
+			sleepRand(0.35, 0.8)
+			local resE = ap({ Type = "EquipLevel", LevelId = equipNode.LevelId, Equipped = true })
+			-- PATCH: 2026-12-30 (revisão puzzle) Success sem transição de
+			-- Status conta como falha: refresh imediato exigindo Equipped.
+			local equipVerified = false
+			local whyE = tostring(resE and (resE.Error or resE.Type) or "sem resposta do servidor")
+			if resE and resE.Success then
+				sleepRand(0.5, 0.9)
+				local v2, m2 = refresh(tool)
+				if v2 and m2 then
+					Panel:UpdateModel(m2, v2)
+				end
+				if m2 and levelStatus(m2, equipNode.LevelId) == "Equipped" then
+					equipVerified = true
+				else
+					whyE = "Success sem transição p/ Equipped (Status=" .. tostring(m2 and levelStatus(m2, equipNode.LevelId) or "?") .. ")"
+				end
+			end
+			if equipVerified then
+				equipFails = 0
+				equipFailNode = nil
+				log("Upgrade equipado (verificado): " .. tostring(equipNode.LevelId))
+			else
+				if equipNode.LevelId == equipFailNode then
+					equipFails = equipFails + 1
+				else
+					equipFailNode = equipNode.LevelId
+					equipFails = 1
+				end
+				if equipFails >= 3 then
+					Panel.action(("Servidor rejeita equipar %s repetidamente (%s) — diagnóstico: %s"):format(tostring(equipNode.Name or equipNode.LevelId), whyE, modelDiagnostic(model, view, tool)))
+					log("EquipLevel streak x3: " .. whyE .. " | " .. identityDetail(tool, view) .. " | " .. modelDiagnostic(model, view, tool))
+					equipFails = 0
+					sleepRand(8.0, 12.0)
+				else
+					Panel.action(("Não equipou %s (%s): %s"):format(tostring(equipNode.Name or equipNode.LevelId), tostring(equipNode.LevelId), whyE))
+					log("Falha ao equipar: " .. whyE .. " | " .. identityDetail(tool, view))
+					sleepRand(1.4, 2.6)
+				end
+			end
+			continue
+		end
+
 		local node = availableNode(model)
 		if node then
 			Panel.action("Desbloqueando upgrade: " .. tostring(node.Name or node.LevelId) .. "...")
 			sleepRand(0.35, 0.85)
 			local res = ap({ Type = "UnlockLevel", LevelId = node.LevelId })
+			-- PATCH: 2026-12-30 (revisão puzzle) Success sem transição de
+			-- Status conta como falha: refresh imediato exigindo
+			-- Owned/Equipped/Unlocked. Equip continua no próximo ciclo via
+			-- equipCandidate (verificado lá também), sem EquipLevel cego aqui.
+			local unlockVerified = false
+			local why = tostring(res and (res.Error or res.Type) or "sem resposta do servidor")
 			if res and res.Success then
-				log("Upgrade desbloqueado: " .. tostring(node.LevelId))
-				sleepRand(0.4, 0.8)
-				if node.Option ~= "Evolve" then
-					pcall(function()
-						ap({ Type = "EquipLevel", LevelId = node.LevelId, Equipped = true })
-					end)
+				sleepRand(0.5, 0.9)
+				local v2, m2 = refresh(tool)
+				if v2 and m2 then
+					Panel:UpdateModel(m2, v2)
 				end
-				sleepRand(0.3, 0.6)
+				if m2 and nodeReached(m2, node.LevelId) then
+					unlockVerified = true
+				else
+					why = "Success sem transição p/ Owned (Status=" .. tostring(m2 and levelStatus(m2, node.LevelId) or "?") .. ")"
+				end
+			end
+			if unlockVerified then
+				unlockFails = 0
+				unlockFailNode = nil
+				log("Upgrade desbloqueado (verificado): " .. tostring(node.LevelId))
+				sleepRand(0.4, 0.8)
 			else
-				local why = tostring(res and (res.Error or res.Type) or "sem resposta do servidor")
-				Panel.action(("Não desbloqueou %s (%s): %s. O servidor rejeitou — confira os itens faltantes na lista."):format(tostring(node.Name or node.LevelId), tostring(node.LevelId), why))
-				log("Falha ao desbloquear: " .. why .. " | " .. identityDetail(tool, view))
-				sleepRand(1.4, 2.6)
+				-- PATCH: 2026-12-30 (puzzle rework) streak no mesmo no: 3a
+				-- rejeicao seguida => diagnostico completo + espera longa
+				-- (antes: loop 1,4-2,6s martelando o mesmo UnlockLevel).
+				if node.LevelId == unlockFailNode then
+					unlockFails = unlockFails + 1
+				else
+					unlockFailNode = node.LevelId
+					unlockFails = 1
+				end
+				if unlockFails >= 3 then
+					Panel.action(("Servidor rejeita %s repetidamente (%s) — diagnóstico: %s"):format(tostring(node.Name or node.LevelId), why, modelDiagnostic(model, view, tool)))
+					log("UnlockLevel streak x3: " .. why .. " | " .. identityDetail(tool, view) .. " | " .. modelDiagnostic(model, view, tool))
+					unlockFails = 0
+					sleepRand(8.0, 12.0)
+				else
+					Panel.action(("Não desbloqueou %s (%s): %s. O servidor rejeitou — confira os itens faltantes na lista."):format(tostring(node.Name or node.LevelId), tostring(node.LevelId), why))
+					log("Falha ao desbloquear: " .. why .. " | " .. identityDetail(tool, view))
+					sleepRand(1.4, 2.6)
+				end
 			end
 			continue
 		end
@@ -7919,7 +8760,9 @@ local function runAutoPuzzle()
 		end
 
 		local doneN, totalN = countLevels(model)
-		if totalN > 0 and doneN >= totalN then
+		-- PATCH: 2026-12-30 (revisão puzzle) 100% exige zero Level Owned
+		-- pendente de equip (countLevels conta Owned como done p/ progresso).
+		if totalN > 0 and doneN >= totalN and not equipCandidate(model) then
 			allDone = true
 			break
 		end
@@ -7932,7 +8775,7 @@ local function runAutoPuzzle()
 		if view and model then
 			Panel:UpdateModel(model, view)
 			local doneN, totalN = countLevels(model)
-			allDone = totalN > 0 and doneN >= totalN
+			allDone = totalN > 0 and doneN >= totalN and not equipCandidate(model)
 		end
 	end
 
@@ -8224,6 +9067,40 @@ questMirror.extract = function(expectNeed)
 	if type(raw) ~= "table" or os.clock() - questMirror.at > 15 then
 		return nil, nil
 	end
+	-- PATCH: 2026-12-30 (rework2) extracao por CHAVE do QuestData (shape
+	-- provado: QuestController repassa arg1; usoQuestWindow soma
+	-- Progress[task] sobre Info.Task[task].Amount): total so vale se o
+	-- denominador somado == expectNeed.
+	do
+		local data = raw
+		if data.Info == nil and type(data[1]) == "table" then
+			data = data[1]
+		end
+		if type(data) == "table" and type(data.Info) == "table" and type(data.Info.Task) == "table" then
+			local prog = type(data.Progress) == "table" and data.Progress or {}
+			local sumCur, sumAmt = 0, 0
+			for taskKey, amtRaw in pairs(data.Info.Task) do
+				local amt = type(amtRaw) == "number" and amtRaw or (type(amtRaw) == "table" and type(amtRaw.Amount) == "number" and amtRaw.Amount or nil)
+				if amt then
+					sumAmt = sumAmt + amt
+					local cv = prog[taskKey]
+					if cv == true then
+						sumCur = sumCur + amt
+					elseif type(cv) == "number" then
+						sumCur = sumCur + math.clamp(cv, 0, amt)
+					end
+				end
+			end
+			if sumAmt == expectNeed and sumAmt > 0 then
+				return sumCur, sumAmt
+			end
+		end
+		-- forma reconhecida mas soma nao fechou (quest multi-task?): nao
+		-- cai no par generico — label segue como fonte, espelho fica nil.
+		if type(data) == "table" and type(data.Info) == "table" and type(data.Info.Task) == "table" then
+			return nil, nil
+		end
+	end
 	local found = nil
 	local function walk(t, depth)
 		if depth > 4 or found then
@@ -8277,6 +9154,19 @@ do
 							end
 						end
 						table.insert(parts, "table{" .. table.concat(keys, ",") .. "}")
+						local pv = v.Progress
+						if type(pv) == "table" then
+							local sk = {}
+							for k2, v2 in pairs(pv) do
+								table.insert(sk, tostring(k2) .. "=" .. type(v2) .. "(" .. string.sub(tostring(v2), 1, 16) .. ")")
+								if #sk >= 6 then
+									break
+								end
+							end
+							table.insert(parts, "Progress{" .. table.concat(sk, ",") .. "}")
+						elseif pv ~= nil then
+							table.insert(parts, "Progress=" .. tostring(pv))
+						end
 					else
 						table.insert(parts, type(v) .. "=" .. string.sub(tostring(v), 1, 40))
 					end
