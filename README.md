@@ -4412,6 +4412,19 @@ function Bring.release()
 		end)
 		Bring.tween = nil
 	end
+	-- PATCH: 2026-12-30 (farm rework) cancela tambem os tweens do bring em
+	-- grupo (Bring.bringGroup): soltar o alvo nao pode deixar os demais
+	-- mobs do pacote sendo movidos por ate 0,5s.
+	if Bring.groupTweens then
+		-- PATCH: 2026-12-30 (revisão) groupTweens virou mapa HRP->tween
+		-- (um tween vivo por mob); release cancela todos por valor.
+		for _, tw in pairs(Bring.groupTweens) do
+			pcall(function()
+				tw:Cancel()
+			end)
+		end
+		Bring.groupTweens = nil
+	end
 	if Bring.holdBv then
 		pcall(function()
 			Bring.holdBv:Destroy()
@@ -6685,24 +6698,46 @@ local function returnFromSubmerged(targetPos)
 	-- PATCH: 2026-12-30 (rework2) busca por DESCENDENTES com nome generico
 	-- (modelo pode nao ser filho direto / nome com espaco / streaming atrasado
 	-- — log 11:23:07 workerModel=false com o jogador a 5 studs do coord).
+	-- PATCH: 2026-12-30 (farm rework) identidade primeiro pelo nome EXATO
+	-- registrado no cliente oficial: InitializeNPC registra
+	-- "Submarine Worker2" (SubmarineTransportationController:191). A busca
+	-- por substring generica vira fallback nomeado (log proprio), mantido
+	-- para o caso do modelo replicar com nome decorado; o filtro Y<-100
+	-- continua como reforco nas duas passagens (nunca como identidade).
 	local function findWorker2()
 		local seenNames = {}
-		for _, folder in ipairs({ Workspace:FindFirstChild("NPCs"), ReplicatedStorage:FindFirstChild("NPCs") }) do
-			if folder then
-				for _, m in ipairs(folder:GetDescendants()) do
-					if string.find(string.lower(m.Name), "submarine worker", 1, true) then
-						if #seenNames < 8 then
-							table.insert(seenNames, m:GetFullName())
-						end
-						local ok, cf = pcall(function()
-							return m:GetPivot()
-						end)
-						if ok and cf.Position.Y < -100 then
-							return cf.Position, m.Name, m
+		local function scanWorker(exact)
+			-- PATCH: 2026-12-30 (revisão r1/r2) ipairs({nil, X}) para no
+			-- primeiro nil e nunca varria o RS.NPCs; iterar por indice fixo.
+			for idx = 1, 2 do
+				local folder = idx == 1 and Workspace:FindFirstChild("NPCs") or ReplicatedStorage:FindFirstChild("NPCs")
+				if folder then
+					for _, m in ipairs(folder:GetDescendants()) do
+						local hitName = exact and m.Name == "Submarine Worker2" or (not exact and string.find(string.lower(m.Name), "submarine worker", 1, true) ~= nil)
+						if hitName then
+							if #seenNames < 8 then
+								table.insert(seenNames, m:GetFullName())
+							end
+							local ok, cf = pcall(function()
+								return m:GetPivot()
+							end)
+							if ok and cf.Position.Y < -100 then
+								return cf.Position, m.Name, m
+							end
 						end
 					end
 				end
 			end
+			return nil, nil, nil
+		end
+		local posX, nameX, modelX = scanWorker(true)
+		if modelX then
+			return posX, nameX, modelX
+		end
+		local posF, nameF, modelF = scanWorker(false)
+		if modelF then
+			log(("SUBMARINE return worker via fallback substring: %s"):format(tostring(nameF)))
+			return posF, nameF, modelF
 		end
 		if #seenNames > 0 then
 			log("SUBMARINE return candidatos worker rejeitados (Y): " .. table.concat(seenNames, ", "))
@@ -6808,11 +6843,26 @@ local function returnFromSubmerged(targetPos)
 				if clickedDest then
 					log("SUBMARINE return destino clicado sem resposta em 6s — InitiateTeleport direto")
 				end
+				-- PATCH: 2026-12-30 (farm rework) argumento STRING, nao a
+				-- tabela: o Gateway oficial devolve `v.Name` da location
+				-- escolhida (GatewayController:575 `u6 = v.Name`, retorno
+				-- em :587) e so entao o controller invoca
+				-- InvokeAsync("InitiateTeleport", u12)
+				-- (SubmarineTransportationController:94). O retorno tambem
+				-- e contrato: aceito SOMENTE se typeof(resT)=="table"
+				-- (.Submarine em :100); qualquer outro valor cai no else de
+				-- recusa (:114-116; -1 so escolhe o texto "stop fighting").
+				-- Antes esta chamada passava a tabela `best` e ignorava resT
+				-- alem do log — forma nao sustentada fora do fluxo do controller.
 				local okT, resT = pcall(function()
-					return RF_SubmarineTransportation:InvokeServer("InitiateTeleport", best)
+					return RF_SubmarineTransportation:InvokeServer("InitiateTeleport", best.Name)
 				end)
-				log(("SUBMARINE return InitiateTeleport(direto) ok=%s type=%s res=%s"):format(tostring(okT), tostring(type(resT)), tostring(resT)))
-				if waitSurfaced(20) and stableSurfaced() then
+				-- PATCH: 2026-12-30 (revisão) erro de pcall tambem e recusa:
+				-- esperar 20s de superficie num invoke que nem voltou so
+				-- atrasava o LeaveAbnormally.
+				local refusedT = (not okT) or typeof(resT) ~= "table"
+				log(("SUBMARINE return InitiateTeleport(direto) ok=%s type=%s res=%s refused=%s destino=%s"):format(tostring(okT), tostring(type(resT)), tostring(resT), tostring(refusedT), tostring(best.Name)))
+				if not refusedT and waitSurfaced(20) and stableSurfaced() then
 					log("SUBMARINE return surfaced via direto destino=" .. tostring(best.Name))
 					task.wait(0.8)
 					return true
@@ -6833,7 +6883,9 @@ local function returnFromSubmerged(targetPos)
 		return false
 	end
 	-- PATCH: 2026-12-30 fallback oficial de emergencia (decompile
-	-- SubmergedIslandController.RequestLeaveIslandAbnormally:520-530/70-79):
+	-- SubmergedIslandController.RequestLeaveIslandAbnormally:83-91 na
+	-- instancia cf94172a "(2)" lida em 2026-12-30 — superando a citacao
+	-- anterior :520-530/70-79, de outra copia do place):
 	-- sem dialogo/portal o jogo expoe esta saida no mesmo remote.
 	log("SUBMARINE return portal falhou — LeaveAbnormally (saida oficial de emergencia)")
 	local okLv, resLv = pcall(function()
@@ -7246,6 +7298,27 @@ local function fireHit(focusModel, opts)
 	end
 	-- PATCH: 2026-12-30 (rework) honesto: erro no FireServer = false (o burst
 	-- re-engaja em vez de achar que bateu); log throttled p/ nao spammar.
+	-- PATCH: 2026-12-30 (farm rework) DESVIO DOCUMENTADO, forma mantida:
+	-- o cliente oficial manda RegisterAttack(duracao, combo) em
+	-- CombatController:728 (`u90.Length/(SpeedMult or 1), u15` — u15 e o
+	-- indice do combo, nao o alvo: incrementa/cicla em :664-668 e monta o
+	-- nome da animacao em :671) e RegisterHit via coroutine com token
+	-- (CombatUtil:584-589, flush :809). A forma legada FireServer(parte,
+	-- fila) (:811) e o else MORTO na config embarcada: o despacho em
+	-- :808-811 e por Flags.COMBAT_REMOTE_THREAD, que e true desde Flags:33
+	-- sem override posterior — ou seja, a forma mantida abaixo e desvio
+	-- tambem em relacao ao branch ativo, nao "uma das duas correntes".
+	-- CORRECAO (revisao r2): reproduzir a forma completa NAO e impossivel —
+	-- o Length sai do cache publico GetMovesetAnimCache (CombatUtil:345-347,
+	-- chamado em CombatController:630) e o token e formula literal em
+	-- :584 (handshake :585, flush :589), reproduzivel numa coroutine propria.
+	-- Mantidos RegisterAttack(2e-09) 1-arg + RegisterHit legada por mandato
+	-- do despacho (nao reproduzir sem sessao de teste em alvo) e aceite do
+	-- servidor desconhecido (SSS invisivel); require/cache desses modulos
+	-- em executor = [nao verificado no alvo]. O sistema seed+xor/cloneref
+	-- do Banana (banana_hub.txt:31426,31439-31447) tambem nao foi importado
+	-- (chave nao provada). Discriminante em alvo: log `farmUntil engage
+	-- ... hp=` por burst — hp parado = envelope, nao mira.
 	local okHit, errHit = pcall(function()
 		RE_RegisterAttack:FireServer(2e-09)
 		RE_RegisterHit:FireServer(targets[1][2], targets)
@@ -7267,13 +7340,41 @@ local function vimClick()
 	end)
 end
 
+local skillReadyMissLogged = false
 local function skillReady(key)
 	local pg = LocalPlayer:FindFirstChild("PlayerGui")
 	local main = pg and pg:FindFirstChild("Main")
 	local skills = main and main:FindFirstChild("Skills")
 	local sk = skills and skills:FindFirstChild(key)
+	-- PATCH: 2026-12-30 (revisão) sonda tambem o path aninhado
+	-- Skills[Tool][key] do padrao Mas do Banana (banana_hub.txt:628-631):
+	-- se a GUI real for aninhada, o FindFirstChild direto nunca achava o no
+	-- e o gate abaixo era pulado em silencio (fallback true).
+	if not sk and skills then
+		for _, cont in ipairs(skills:GetChildren()) do
+			local cand = cont:FindFirstChild(key)
+			if cand then
+				sk = cand
+				break
+			end
+		end
+	end
 	if not sk then
+		if not skillReadyMissLogged then
+			skillReadyMissLogged = true
+			-- Estrutura real da GUI de skills = [não verificado no alvo]
+			-- ate este log sair; ate la o gate fica inativo (true) declarado.
+			log("skillReady: no da skill nao achado em Skills[" .. tostring(key) .. "] (direto nem aninhado) — gate Title/Cooldown INATIVO neste cast")
+		end
 		return true
+	end
+	-- PATCH: 2026-12-30 (farm rework) gate Title do padrao Mas do Banana
+	-- (banana_hub.txt:637-641): Title TextLabel com TextColor3.R<0.5 = skill
+	-- bloqueada/cooldown na GUI. Sem Title no no, vale so o Cooldown abaixo
+	-- (comportamento atual preservado).
+	local title = sk:FindFirstChild("Title")
+	if title and title:IsA("TextLabel") and title.TextColor3.R < 0.5 then
+		return false
 	end
 	local cd = sk:FindFirstChild("Cooldown")
 	if cd then
@@ -7334,7 +7435,10 @@ local SEA_ZONES = {
 }
 
 -- PATCH: 2026-12-30 (bringmob) achado da busca decompile+opensources+changelog:
--- o jogo NAO expoe remote de pull (decompile 6573 fontes: nenhum BringMob/pull;
+-- o jogo NAO expoe remote de pull (decompile: 6584 LuaSourceContainer em
+-- ReplicatedStorage na instancia cf94172a "(2)", contagem executada em
+-- 2026-12-30 nesta sessao — superando a citacao anterior de 6573 fontes,
+-- que era de outra instancia/copia; nenhum BringMob/pull;
 -- RegisterHit so informa a parte atingida — CombatUtil:745/754). Todo bring
 -- real dos hubs e engenharia de rede do cliente: SimulationRadius gigante
 -- (bf_dnv.lua:562; Nousigi :4177) + escrever CFrame do HRP SO quando o cliente
@@ -7477,6 +7581,102 @@ function Bring.bring(enemy)
 		tw:Play()
 	end
 	return true
+end
+
+-- PATCH: 2026-12-30 (farm rework) bring em grupo mesmo-nome, ideia do
+-- BringEnemy do Banana (banana_hub.txt:547-578: demais inimigos de mesmo
+-- nome a <=3000 do alvo primario recebem o destino) com tres cortes
+-- deliberados: (1) raio conservador de 300 studs do HRP do primario (nao
+-- 3000 — a banda de tween existente e 4<dist<400, linha do Bring.bring
+-- acima); (2) o gate de ownership e o MESMO tri-estado do bring individual
+-- (owns(): nega owned=false e owned=nil submerso); (3) sem hold novo, sem
+-- BodyVelocity/WalkSpeed=0/CanCollide nos demais — so o tween de CFrame
+-- ao destino, cancelado pelo release(). O bug u34 do Banana (:524,:564-569,
+-- um mob perto do alvo bloqueia os demais) e o nao-restore NAO foram
+-- importados. O hold unico (holdPart/holdHum) continua sendo so do alvo
+-- primario, via Bring.bring.
+-- PATCH: 2026-12-30 (revisão) raio 300 = exemplo provisorio de
+-- ANALISE-FARM-BANANA sem denominador empirico (o Banana mede mob-primario
+-- <=3000 em :545-554); sao DUAS metricas distintas: candidato a <=300 do
+-- HRP do primario (:4014) e destino na banda 4<dist<400 ate o HRP do
+-- jogador (:4018-4019, mesma formula do bring primario). Ajustar so com
+-- log de distancias reais.
+function Bring.bringGroup(enemy)
+	if not enemy or not enemy:IsA("Model") then
+		return 0
+	end
+	local rootP = hrp()
+	local primHrpe = enemy:FindFirstChild("HumanoidRootPart")
+	if not rootP or not primHrpe then
+		return 0
+	end
+	local folder = Workspace:FindFirstChild("Enemies")
+	if not folder then
+		return 0
+	end
+	local primPos = primHrpe.Position
+	local pulledSet = {}
+	-- PATCH: 2026-12-30 (farm rework/revisão) poda tweens concluidos/
+	-- cancelados/quebrados: o burst chama bringGroup por iteracao e o mapa
+	-- so era limpo no release() (troca de alvo) — farm longo no mesmo pacote
+	-- acumularia refs mortas. Leitura de PlaybackState com pcall (tween
+	-- destruido nao pode abortar o burst; o chamador nao tem pcall).
+	if Bring.groupTweens then
+		for hrpK, tw0 in pairs(Bring.groupTweens) do
+			local okPs, st0 = pcall(function()
+				return tw0.PlaybackState
+			end)
+			if not okPs or st0 == Enum.PlaybackState.Completed or st0 == Enum.PlaybackState.Cancelled then
+				Bring.groupTweens[hrpK] = nil
+			end
+		end
+	end
+	for _, m in ipairs(folder:GetChildren()) do
+		if m ~= enemy and m.Name == enemy.Name and m:IsA("Model") then
+			local humM = m:FindFirstChildOfClass("Humanoid")
+			local hrpM = m:FindFirstChild("HumanoidRootPart")
+			if humM and hrpM and humM.Health > 0 and (primPos - hrpM.Position).Magnitude <= 300 then
+				local ownedM = Bring.owns(hrpM)
+				if ownedM ~= false and not (ownedM == nil and rootP.Position.Y < -100) then
+					local destM = Vector3.new(rootP.Position.X, hrpM.Position.Y, rootP.Position.Z)
+					local distM = (destM - hrpM.Position).Magnitude
+					if distM > 4 and distM < 400 then
+						-- PATCH: 2026-12-30 (revisão) um tween vivo por mob:
+						-- o burst (0,13-0,21s) e mais rapido que o tween
+						-- (ate 0,5s); criar outro sem cancelar disputava o
+						-- CFrame (snap-back p/ destino velho). Espelha o
+						-- primario (:3958-3963): cancela o anterior do mob.
+						Bring.groupTweens = Bring.groupTweens or {}
+						local prevTw = Bring.groupTweens[hrpM]
+						if prevTw then
+							pcall(function()
+								prevTw:Cancel()
+							end)
+						end
+						local twM = TweenService:Create(hrpM, TweenInfo.new(math.clamp(distM / 300, 0.08, 0.5), Enum.EasingStyle.Linear), { CFrame = CFrame.new(destM) })
+						Bring.groupTweens[hrpM] = twM
+						twM:Play()
+						pulledSet[m] = true
+					end
+				end
+			end
+		end
+	end
+	-- PATCH: 2026-12-30 (revisão) n= conta mobs DISTINTOS puxados nesta
+	-- chamada (conjunto), nao criacoes de tween — o log anterior inflava
+	-- o discriminante proposto no relatorio.
+	local pulled = 0
+	for _ in pairs(pulledSet) do
+		pulled = pulled + 1
+	end
+	if pulled > 0 then
+		local nowG = os.clock()
+		if nowG - (Bring.grpAt or 0) > 15 then
+			Bring.grpAt = nowG
+			log(("bringMob grupo %s n=%d (raio 300 do primario)"):format(tostring(enemy.Name), pulled))
+		end
+	end
+	return pulled
 end
 
 local function otherSpawnForMob(fromPos, mobName)
@@ -7739,6 +7939,42 @@ local function farmUntil(check, label, opts)
 				local parentName = enemy.Parent and enemy.Parent.Name or ""
 				if parentName == "SeaBeasts" or parentName == "SeaEvents" or not enemy:FindFirstChildOfClass("Humanoid") then
 					hoverYStable = 30 + rand(0, 6)
+				else
+					-- PATCH: 2026-12-30 (farm rework/revisão) altura de hover por
+					-- tool EQUIPADA (o equip ja rodou em needFruit/useMode
+					-- acima). HIBRIDO declarado, nao mapa unico do Banana: os
+					-- offsets dele sao por MODO+estado com Ys conflitantes
+					-- (Kill fruta30/resto10 :281-284; Kill2 fruta30/resto
+					-- (10,8) :316-319; Sword dedicado 30 :372-373; Mas fruta
+					-- <=HealthM 20 :401-402, melee senao 30 :424-425; Masgun
+					-- gun <=HealthM (35,8) :440-441, melee senao 30 :463-464).
+					-- Adotado: fruta 30 (Kill:282), sword 30 (modo dedicado
+					-- :373), gun 35 (Masgun:441 — INFERENCIA, sem regra geral
+					-- de gun no Banana), melee 10 (loop generico :284). O
+					-- jitter rand somado e herdado do _core, nao do Banana.
+					-- So o Y foi adotado: a geometria horizontal do
+					-- hoverCFrame (6 studs atras + lookAt) e a provada em alvo
+					-- e fica intacta, assim como chegada/anti-stuck/snap.
+					-- Categoria desconhecida mantem o default CFG.Hover.
+					-- Fruta testada por isFruitTool PRIMEIRO: toolCategory
+					-- devolve WeaponType verbatim antes de ToolTip, o que
+					-- tornava o ramo fruta morto p/ fruta com WeaponType.
+					local eqTool = char() and char():FindFirstChildOfClass("Tool") or nil
+					local eqCat = nil
+					if eqTool and isFruitTool(eqTool) then
+						eqCat = "Blox Fruit"
+					else
+						eqCat = eqTool and toolCategory(eqTool) or nil
+					end
+					if eqCat == "Blox Fruit" then
+						hoverYStable = 30 + rand(0, 6)
+					elseif eqCat == "Gun" then
+						hoverYStable = 35 + rand(0, 6)
+					elseif eqCat == "Sword" then
+						hoverYStable = 30 + rand(0, 6)
+					elseif eqCat == "Melee" then
+						hoverYStable = 10 + rand(0, 4)
+					end
 				end
 			end
 		end
@@ -7803,6 +8039,10 @@ local function farmUntil(check, label, opts)
 			-- profundidade do rework2 saiu.
 			if opts.bringMob then
 				Bring.bring(enemy)
+				-- PATCH: 2026-12-30 (farm rework) pacote mesmo-nome junto:
+				-- o primario fica no hold provado; os demais (raio 300,
+				-- owns tri-estado) so recebem o tween — ver Bring.bringGroup.
+				Bring.bringGroup(enemy)
 			end
 			if not fireHit(enemy, opts) then
 				break
@@ -9009,11 +9249,42 @@ local function travelSubmerged()
 		moveTo(Vector3.new(-16417.6, 74.26, 1811.3))
 		task.wait(0.5)
 	end
-	local npcOk, npcRes = pcall(function()
-		return CommF:InvokeServer("NPC", "Submarine Worker")
+	-- PATCH: 2026-12-30 (farm rework) o pre-passo CommF "NPC" NAO e
+	-- sustentado pelo texto oficial: a entrada legitima e dialogo local
+	-- (registro NPCManager "Submarine Worker" em
+	-- TikiSubmarineController:271) -> AskKilledTikiBoss no RF
+	-- SubmarineWorkerSpeak (:193; o dialogo so oferece a viagem se o
+	-- retorno for true, :251) -> TravelToSubmergedIsland no mesmo RF
+	-- (:212). O loop de nivel do Banana tambem viaja sem CommF
+	-- (banana_hub.txt:2812). Substituido pelo gate oficial logado, SEM
+	-- abortar quando ask~=true: se o servidor nao o exige no handler do
+	-- Travel (SSS invisivel = ponto cego), abortar aqui quebraria a
+	-- entrada que os logs antigos provavam; a chegada continua decidida
+	-- pela geometria (arrivedDeep abaixo).
+	-- PATCH: 2026-12-30 (revisão) dialogo aberto antes do Ask (mesmo
+	-- OnTalkToNPC do retorno :3204-3210): sem sessao, ask=false era o
+	-- resultado esperado mesmo com gate exigido — nao discriminava nada.
+	-- Probe UNIDIRECIONAL: ask~=true + arrivedDeep => Travel aceito sem
+	-- Ask=true NESTA sessao. O inverso NAO conclui (CommF removido, sessao
+	-- e Lock/Load do JumpTo :207-212 variam juntas; isolar antes de afirmar).
+	if worker then
+		local okTalkE, errTalkE = pcall(function()
+			OnTalkToNPC:FireServer(worker)
+		end)
+		log(("SUBMARINE entry OnTalkToNPC ok=%s err=%s"):format(tostring(okTalkE), tostring(errTalkE)))
+		task.wait(1.0)
+	end
+	local askOk, askRes = pcall(function()
+		return RF_SubmarineWorkerSpeak:InvokeServer("AskKilledTikiBoss")
 	end)
-	log(("SUBMARINE CommF NPC ok=%s res=%s"):format(tostring(npcOk), tostring(npcRes)))
+	log(("SUBMARINE askTiki ok=%s res=%s"):format(tostring(askOk), tostring(askRes)))
 	task.wait(0.5)
+	-- PATCH: 2026-12-30 (revisão) recheck de parada apos os yields de
+	-- dialogo/Ask: stop durante o invoke nao pode disparar o Travel.
+	if Run.stop or FarmStop.stop then
+		log("SUBMARINE entry abortada por stop apos Ask (antes do Travel)")
+		return false
+	end
 	local ok, res = pcall(function()
 		return RF_SubmarineWorkerSpeak:InvokeServer("TravelToSubmergedIsland")
 	end)
