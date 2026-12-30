@@ -4608,13 +4608,24 @@ local function ensureBoatSeated()
 			end
 		end
 		log(("BOAT snapshot before=%d boatsFolder=%s"):format(beforeCount, tostring(folder0 ~= nil)))
-		local dealer = { Name = "Boat Dealer (West Dock Tiki)", Pos = KNOWN_BOAT_DEALER_POS, Dist = 0, Source = "TikiWestDock", WsCount = 0, RsCount = 0 }
+		-- PATCH: 2026-12-30 (rework) dealer mais perto via finder existente;
+		-- coord fixa de Tiki so como fallback.
+		local dealer = nil
+		if type(findNearestBoatDealer) == "function" then
+			local okD, dFound = pcall(findNearestBoatDealer)
+			if okD then
+				dealer = dFound
+			end
+		end
+		if not dealer then
+			dealer = { Name = "Boat Dealer (West Dock Tiki)", Pos = KNOWN_BOAT_DEALER_POS, Dist = 0, Source = "TikiWestDock", WsCount = 0, RsCount = 0 }
+		end
 		local bought = false
 		if dealer then
 			local dpos = dealer.Pos
 			local root0 = hrp()
 			log(("BOAT dealer found name=%s source=%s pos=%s distBefore=%s wsCount=%d rsCount=%d"):format(dealer.Name, tostring(dealer.Source), tostring(dpos), tostring(root0 and math.floor((dpos - root0.Position).Magnitude) or -1), dealer.WsCount or 0, dealer.RsCount or 0))
-			Panel.action("Comprando barco no Boat Dealer (West Dock Tiki) (" .. BOAT_TYPE .. ")...")
+			Panel.action("Comprando barco no " .. tostring(dealer.Name) .. " (" .. BOAT_TYPE .. ")...")
 			local arrived = moveTo(dpos + Vector3.new(0, 6, 0))
 			local root = hrp()
 			log(("BOAT travel to dealer arrived=%s distAfter=%s rootPos=%s stop=%s"):format(tostring(arrived), tostring(root and math.floor((dpos - root.Position).Magnitude) or -1), tostring(root and root.Position), tostring(Run.stop or FarmStop.stop)))
@@ -4686,7 +4697,9 @@ local function ensureBoatSeated()
 		tostring(hPre and hPre.SeatPart == nil),
 		tostring(hPre and hPre.Health)))
 	local arrivedSeat = moveTo(seat.Position + Vector3.new(0, 4, 0))
-	local sitDeadline = os.clock() + 6
+	-- PATCH: 2026-12-30 (rework) janela maior + intervalo 1,6s (cooldown de
+	-- resit do jogo e 3s; disparar Sit a cada 1,2s queimava a janela util).
+	local sitDeadline = os.clock() + 9
 	local nextSitFire = 0
 	local h2 = hum()
 	while os.clock() < sitDeadline and not Run.stop and not FarmStop.stop do
@@ -4700,7 +4713,7 @@ local function ensureBoatSeated()
 			end
 		end
 		if os.clock() >= nextSitFire and not isServerSeatedNow() then
-			nextSitFire = os.clock() + 1.2
+			nextSitFire = os.clock() + 1.6
 			local okF, errF = pcall(function()
 				RE_ServerSeat:FireServer("Sit", seat)
 			end)
@@ -4732,8 +4745,123 @@ local function ensureBoatSeated()
 	return nil
 end
 
-local boatGateCacheSeat, boatGateCacheAt = nil, 0
-local lastWedgedRespawnAt = 0
+-- (rework) cache/throttle do barco moram em BM (definido logo abaixo).
+
+-- PATCH: 2026-12-30 (rework) telemetria oficial + probe de rollout: estado
+-- via BoatController.getSailing (pcall, 1 tentativa) e Sim/World do jogo
+-- require-ados sob demanda. Qualquer falha => fallback navegacao classica.
+-- PATCH: 2026-12-30 (rework) estado consolidado em 1 registrador (limite de
+-- 200 locais do chunk principal atingido nesta leva — nao voltar a espalhar).
+local BM = { tried = false, gateAt = 0, lastRespawnAt = -600 }
+
+BM.mods = function()
+	-- PATCH: 2026-12-30 (rework review) latch so vale com algum require ok;
+	-- falha transitória de replicacao retenta apos 30s (nao morre calado).
+	if BM.tried and (BM.ctrl or BM.sim or BM.world) then
+		return BM.ctrl, BM.sim, BM.world
+	end
+	if BM.tried and os.clock() - (BM.triedAt or 0) < 30 then
+		return BM.ctrl, BM.sim, BM.world
+	end
+	BM.tried = true
+	BM.triedAt = os.clock()
+	pcall(function()
+		BM.ctrl = require(ReplicatedStorage.Controllers.BoatController)
+	end)
+	pcall(function()
+		BM.sim = require(ReplicatedStorage.Modules.Boats.Sim)
+	end)
+	pcall(function()
+		BM.world = require(ReplicatedStorage.Modules.Boats.World)
+	end)
+	return BM.ctrl, BM.sim, BM.world
+end
+
+BM.sailing = function()
+	local ctrl = BM.mods()
+	if not ctrl then
+		return nil
+	end
+	local st, stats, inp, prm = nil, nil, nil, nil
+	pcall(function()
+		st, stats, inp, prm = ctrl.getSailing()
+	end)
+	if type(st) ~= "table" then
+		return nil
+	end
+	return st, stats, inp, prm
+end
+
+BM.probeTravel = function(steerAxis, st, stats, prm)
+	local _, SimM, WorldM = BM.mods()
+	if not SimM or not WorldM or not Boat.model or type(st) ~= "table" or type(prm) ~= "table" then
+		return nil
+	end
+	if BM.pworldFor ~= Boat.model then
+		local w = nil
+		pcall(function()
+			w = WorldM.forClient(Boat.model)
+		end)
+		BM.pworld, BM.pworldFor = w, Boat.model
+	end
+	local world = BM.pworld
+	if not world then
+		return nil
+	end
+	local function enc(x)
+		local e = nil
+		pcall(function()
+			e = SimM.encodeAxis(x)
+		end)
+		return type(e) == "number" and e or math.floor(math.clamp(x, -1, 1) * 127)
+	end
+	local input = { throttle = enc(1), steer = enc(steerAxis), boost = false }
+	-- PATCH: 2026-12-30 (rework review) clona o estado antes do rollout
+	-- (getSailing pode devolver o estado VIVO do predictor do jogo; Sim.step
+	-- muta world, possivelmente tambem o state) e restaura o world inteiro.
+	local function cloneDeep(v, depth, seen)
+		if type(v) ~= "table" or depth > 3 then
+			return v
+		end
+		seen = seen or {}
+		if seen[v] then
+			return seen[v]
+		end
+		local c = {}
+		seen[v] = c
+		for k2, v2 in pairs(v) do
+			c[k2] = cloneDeep(v2, depth + 1, seen)
+		end
+		return c
+	end
+	local worldSnap = {}
+	for k2, v2 in pairs(world) do
+		worldSnap[k2] = v2
+	end
+	local okRoll, newState = pcall(function()
+		local s = cloneDeep(st, 0)
+		for _ = 1, 30 do
+			s = SimM.step(s, input, prm, stats, world)
+		end
+		return s
+	end)
+	for k2 in pairs(world) do
+		if worldSnap[k2] == nil then
+			world[k2] = nil
+		end
+	end
+	for k2, v2 in pairs(worldSnap) do
+		world[k2] = v2
+	end
+	if not okRoll or type(newState) ~= "table" or typeof(newState.position) ~= "Vector3" or typeof(st.position) ~= "Vector3" then
+		if not BM.probeFailLogged then
+			BM.probeFailLogged = true
+			log("BOAT probe indisponivel (rollout falhou) — fallback navegacao")
+		end
+		return nil
+	end
+	return (newState.position - st.position).Magnitude
+end
 
 local function driveBoatTo(targetPos, timeoutSec)
 	local seat = Boat.seat
@@ -4755,7 +4883,7 @@ local function driveBoatTo(targetPos, timeoutSec)
 	local gateOpen = false
 	-- PATCH: 2026-12-30 (revisao) cache do gate por seat (120s): se ocupante
 	-- nunca replica neste modo, nao pagar +15s em toda chamada de drive.
-	if boatGateCacheSeat == seat and os.clock() - boatGateCacheAt < 120 then
+	if BM.gateSeat == seat and os.clock() - BM.gateAt < 120 then
 		gateOpen = true
 		log("BOAT drive gate cached seat=" .. tostring(seat.Name))
 	end
@@ -4783,8 +4911,8 @@ local function driveBoatTo(targetPos, timeoutSec)
 		end
 		log(("BOAT drive gate occupant=%s serverSeated=%s gateOpen=%s esperou=%ds"):format(tostring(occOk), tostring(isServerSeatedNow()), tostring(gateOpen), math.floor(os.clock() - tGate)))
 		if gateOpen then
-			boatGateCacheSeat = seat
-			boatGateCacheAt = os.clock()
+			BM.gateSeat = seat
+			BM.gateAt = os.clock()
 		end
 	end
 	-- PATCH: 2026-12-30 (revisao) recheck pos-gate: sair do barco/destruir o
@@ -4794,6 +4922,11 @@ local function driveBoatTo(targetPos, timeoutSec)
 		log("BOAT drive abort pos-gate: seatParent=" .. tostring(seat.Parent ~= nil) .. " sit=" .. tostring(hG and hG.Sit))
 		return false
 	end
+	-- PATCH: 2026-12-30 (rework) modo oficial na entrada (Piloted/Scripted !=
+	-- autoridade de input; ocupante sozinho nao prova modo).
+	local stGate = BM.sailing()
+	log(("BOAT drive mode gate mode=%s simSpd=%s"):format(tostring(stGate and stGate.mode), tostring(stGate and stGate.speed)))
+
 	local function sendKey(key, down)
 		local kc = type(key) == "string" and Enum.KeyCode[key] or key
 		if kc == nil then
@@ -4838,45 +4971,41 @@ local function driveBoatTo(targetPos, timeoutSec)
 				boatSize = bbSize
 			end
 		end
+		-- PATCH: 2026-12-30 (rework) scoring por SEGMENTO: minimo de
+		-- islandDist e maximo de rockPush ao longo do trajeto (nao so no
+		-- candidato) — rocha no meio era o furo do metodo anterior.
 		local bestClear, bestClearD = nil, nil
-		local bestAny, bestAnyV = nil, nil
-		local fbClear, fbClearD = nil, nil
-		local fbAny, fbAnyV = nil, nil
+		local bestAny, bestAnyScore = nil, nil
 		for i = 0, 7 do
 			local ang = math.rad(i * 45)
 			local cand = Vector3.new(fromPos.X + math.cos(ang) * 900, fromPos.Y, fromPos.Z + math.sin(ang) * 900)
-			local v = islandDistAt(cand)
-			if v then
-				if not fbAnyV or v > fbAnyV then
-					fbAny, fbAnyV = cand, v
+			local dirVec = Vector3.new(cand.X - fromPos.X, 0, cand.Z - fromPos.Z)
+			local segMin, pushMax = math.huge, 0
+			for _, t in ipairs({ 0.25, 0.5, 0.75, 1 }) do
+				local p = fromPos:Lerp(cand, t)
+				local v = islandDistAt(Vector3.new(p.X, fromPos.Y, p.Z))
+				if v and v < segMin then
+					segMin = v
 				end
-				if v >= 750 then
+				local pm = rockPushAt(p, dirVec, boatSize)
+				if pm and pm > pushMax then
+					pushMax = pm
+				end
+			end
+			if segMin ~= math.huge then
+				local score = segMin - pushMax * 4
+				if not bestAnyScore or score > bestAnyScore then
+					bestAny, bestAnyScore = cand, score
+				end
+				if segMin >= 750 and pushMax < 30 then
 					local d = preferTarget and (cand - Vector3.new(preferTarget.X, cand.Y, preferTarget.Z)).Magnitude or 0
-					if not fbClearD or d < fbClearD then
-						fbClear, fbClearD = cand, d
-					end
-				end
-				local dirVec = Vector3.new(cand.X - fromPos.X, 0, cand.Z - fromPos.Z)
-				local mid1 = fromPos:Lerp(cand, 1 / 3)
-				local mid2 = fromPos:Lerp(cand, 2 / 3)
-				local mid1V = islandDistAt(Vector3.new(mid1.X, fromPos.Y, mid1.Z))
-				local mid2V = islandDistAt(Vector3.new(mid2.X, fromPos.Y, mid2.Z))
-				local pushMag = rockPushAt(cand, dirVec, boatSize)
-				local eligible = (mid1V == nil or mid1V >= 0) and (mid2V == nil or mid2V >= 0) and (pushMag == nil or pushMag < 30)
-				if eligible then
-					if not bestAnyV or v > bestAnyV then
-						bestAny, bestAnyV = cand, v
-					end
-					if v >= 750 then
-						local d = preferTarget and (cand - Vector3.new(preferTarget.X, cand.Y, preferTarget.Z)).Magnitude or 0
-						if not bestClearD or d < bestClearD then
-							bestClear, bestClearD = cand, d
-						end
+					if not bestClearD or d < bestClearD then
+						bestClear, bestClearD = cand, d
 					end
 				end
 			end
 		end
-		return bestClear or bestAny or fbClear or fbAny
+		return bestClear or bestAny
 	end
 	local function segmentClear(fromPos, toPos)
 		if not IslandDistanceFn then
@@ -4943,6 +5072,12 @@ local function driveBoatTo(targetPos, timeoutSec)
 	local driveStartAt = os.clock()
 	local lastWRepressAt = driveStartAt
 	local deadline = os.clock() + effTimeout
+	-- PATCH: 2026-12-30 (rework) estado do novo metodo de navegação.
+	local crumbs = {}
+	local lastCrumbPos = nil
+	local probeAt, probeSteer, probeSteerUntil, probeState = 0, nil, 0, "off"
+	local lastExitStuckCount = -1
+	local sailingSt, sailingStats, sailingPrm = nil, nil, nil
 	while not Run.stop and not FarmStop.stop and os.clock() < deadline do
 		if not seat.Parent then
 			log("BOAT drive abort: seat destroyed")
@@ -4965,6 +5100,14 @@ local function driveBoatTo(targetPos, timeoutSec)
 			end
 		end
 		local seatPos = seat.Position
+		sailingSt, sailingStats, _, sailingPrm = BM.sailing()
+		if (not lastCrumbPos or (seatPos - lastCrumbPos).Magnitude > 100) and lastSpdWin > 3 then
+			lastCrumbPos = seatPos
+			crumbs[#crumbs + 1] = { pos = seatPos, isl = islandDistAt(seatPos), at = os.clock() }
+			if #crumbs > 40 then
+				table.remove(crumbs, 1)
+			end
+		end
 		local flatDist = (Vector3.new(targetPos.X, 0, targetPos.Z) - Vector3.new(seatPos.X, 0, seatPos.Z)).Magnitude
 		if flatDist <= 150 then
 			ok = true
@@ -4980,7 +5123,7 @@ local function driveBoatTo(targetPos, timeoutSec)
 			pcall(function()
 				occTick = seat:GetAttribute("ServerSeatOccupant") == LocalPlayer.UserId
 			end)
-			log(("BOAT drive tick route=%s dist=%d alt=%d moved=%d spd=%d isl=%s stuck=%d cross=%.2f wp=%s occ=%s srv=%s w=%s boost=%s steer=%s"):format(routeMode, math.floor(flatDist), math.floor(seatPos.Y), math.floor((seatPos - startSeatPos).Magnitude), math.floor(lastSpdWin), tostring(islNow and math.floor(islNow) or -1), stuckCount, lastCrossY, tostring((routeMode == "exit" and exitWP) and math.floor((exitWP - seatPos).Magnitude) or -1), tostring(occTick), tostring(isServerSeatedNow()), tostring(wDown), tostring(boostDown), tostring(steerKey)))
+			log(("BOAT drive tick route=%s dist=%d alt=%d moved=%d spd=%d isl=%s stuck=%d cross=%.2f wp=%s occ=%s srv=%s w=%s boost=%s steer=%s mode=%s simSpd=%s probe=%s crumbs=%d"):format(routeMode, math.floor(flatDist), math.floor(seatPos.Y), math.floor((seatPos - startSeatPos).Magnitude), math.floor(lastSpdWin), tostring(islNow and math.floor(islNow) or -1), stuckCount, lastCrossY, tostring((routeMode == "exit" and exitWP) and math.floor((exitWP - seatPos).Magnitude) or -1), tostring(occTick), tostring(isServerSeatedNow()), tostring(wDown), tostring(boostDown), tostring(steerKey), tostring(sailingSt and sailingSt.mode), tostring(sailingSt and sailingSt.speed and math.floor(sailingSt.speed)), probeState, #crumbs))
 		end
 		if routeMode == "target" and islNow and islNow < 400 then
 			routeMode = "exit"
@@ -5002,11 +5145,13 @@ local function driveBoatTo(targetPos, timeoutSec)
 					log(("BOAT drive exit held: corridor blocked isl=%d"):format(math.floor(islNow)))
 				end
 			end
-			if routeMode == "exit" and os.clock() - lastExitAt >= 8 then
-				lastExitAt = os.clock()
+			-- PATCH: 2026-12-30 (rework) commitment: so recalcula apos NOVO stuck
+			-- (recalcular a cada 8s oscilava o heading e nunca saia da ilha).
+			if routeMode == "exit" and stuckCount > lastExitStuckCount then
+				lastExitStuckCount = stuckCount
 				local wp = computeExitWP(seatPos, targetPos)
-				if wp and (not exitWP or (wp - exitWP).Magnitude > 300) then
-					log(("BOAT drive exitWP mudou dist=%d (heading recalculado)"):format(math.floor((wp - seatPos).Magnitude)))
+				if wp then
+					log(("BOAT drive exitWP recalc stuck=%d dist=%d"):format(stuckCount, math.floor((wp - seatPos).Magnitude)))
 					exitWP = wp
 					currentTarget = wp
 				end
@@ -5034,12 +5179,12 @@ local function driveBoatTo(targetPos, timeoutSec)
 			-- PATCH: 2026-12-30 (revisao) respawn por encalhe so perto do dealer
 			-- (viagem+BuyBoat) e com throttle global de 10min entre drives.
 			local rDl = hrp()
-			local wedgedNearIsland = stuckCount >= 4 and movedWindow < 5 and islNow ~= nil and islNow < 800 and rDl ~= nil and (rDl.Position - KNOWN_BOAT_DEALER_POS).Magnitude < 3000 and os.clock() - lastWedgedRespawnAt > 600
-			if not respawnTried and (((seatPos - startSeatPos).Magnitude < 50 and os.clock() - driveStartAt > 20) or wedgedNearIsland) then
+			local wedgedNearIsland = stuckCount >= 4 and movedWindow < 5 and islNow ~= nil and islNow < 800 and rDl ~= nil and (rDl.Position - KNOWN_BOAT_DEALER_POS).Magnitude < 3000 and os.clock() - BM.lastRespawnAt > 600
+			-- PATCH: 2026-12-30 (rework) throttle global vale p/ os DOIS ramos de
+			-- respawn (comprar barco repetido em falha sistemica era dreno).
+			if not respawnTried and os.clock() - BM.lastRespawnAt > 600 and (((seatPos - startSeatPos).Magnitude < 50 and os.clock() - driveStartAt > 20) or wedgedNearIsland) then
 				respawnTried = true
-				if wedgedNearIsland then
-					lastWedgedRespawnAt = os.clock()
-				end
+				BM.lastRespawnAt = os.clock()
 				log("BOAT drive frozen/wedged at spawn — respawning boat wedged=" .. tostring(wedgedNearIsland))
 				setSteer(nil)
 				setReverse(false)
@@ -5126,14 +5271,19 @@ local function driveBoatTo(targetPos, timeoutSec)
 			end
 			setReverse(true)
 			local guidedSteer = unstickSide
-			-- PATCH: 2026-12-30 (revisao) fora do exit o lado vem da paridade
-			-- (unstickSide fixo nunca alternava no modo target).
-			if routeMode ~= "exit" then
-				guidedSteer = (stuckCount % 2 == 0) and "A" or "D"
+			-- PATCH: 2026-12-30 (rework) re guiada ao ultimo breadcrumb limpo
+			-- (popa aponta p/ ele; convencao A/D da re mantida):
+			local crumbT = nil
+			for ci = #crumbs, 1, -1 do
+				if crumbs[ci].isl and crumbs[ci].isl >= 800 then
+					crumbT = crumbs[ci].pos
+					break
+				end
 			end
-			if routeMode == "exit" and exitWP then
+			crumbT = crumbT or (crumbs[#crumbs] and crumbs[#crumbs].pos)
+			if crumbT then
 				local f0 = seat.CFrame.LookVector * Vector3.new(1, 0, 1)
-				local d0 = Vector3.new(exitWP.X - seatPos.X, 0, exitWP.Z - seatPos.Z)
+				local d0 = Vector3.new(seatPos.X - crumbT.X, 0, seatPos.Z - crumbT.Z)
 				if f0.Magnitude > 0.01 and d0.Magnitude > 0.01 then
 					local cx = f0.Unit.Z * d0.Unit.X - f0.Unit.X * d0.Unit.Z
 					guidedSteer = cx < -0.12 and "A" or cx > 0.12 and "D" or nil
@@ -5151,14 +5301,37 @@ local function driveBoatTo(targetPos, timeoutSec)
 				sendKey("W", true)
 				wDown = true
 			end
-			local wantBoost
-			if flyCapable then
-				-- voo legitimo: bit boost (LeftShift) alimenta o Booster da Sim
-				-- (fuel queima/recarrega sozinho); longe da ilha (islandAlpha).
-				wantBoost = (not islNow or islNow >= 1000)
-			else
-				wantBoost = (not islNow or islNow >= 1000) and lastSpdWin < 135
+			-- PATCH: 2026-12-30 (rework) probe-first: rollout oficial de 1s so
+			-- em modo Active e perto de terra; centro bloqueado => testa os
+			-- lados; tudo bloqueado => unstick imediato (nao acelera na parede).
+			-- PATCH: 2026-12-30 (rework review) probe so em velocidade baixa
+			-- (ou muito perto de terra): rollout nao corre em cadencia fixa
+			-- disputando o loop de navegacao.
+			if sailingSt and sailingSt.mode == "Active" and islNow and islNow < 850 and ((sailingSt.speed and math.abs(sailingSt.speed) < 25) or islNow < 400) and os.clock() - probeAt >= 0.6 then
+				probeAt = os.clock()
+				local traveled0 = BM.probeTravel(0, sailingSt, sailingStats, sailingPrm)
+				if traveled0 == nil then
+					probeState = "unavail"
+				elseif traveled0 < 8 then
+					local tL = BM.probeTravel(-1, sailingSt, sailingStats, sailingPrm)
+					local tR = BM.probeTravel(1, sailingSt, sailingStats, sailingPrm)
+					if (tL or -1) < 5 and (tR or -1) < 5 then
+						probeState = "blocked"
+						unstickUntil = os.clock() + 6
+						log("BOAT probe blocked ahead (rollout parado) — unstick imediato")
+					else
+						probeSteer = ((tR or -1) >= (tL or -1)) and "D" or "A"
+						probeSteerUntil = os.clock() + 2
+						probeState = "steer" .. probeSteer
+					end
+				else
+					probeState = "clear"
+					probeSteer = nil
+				end
 			end
+			-- PATCH: 2026-12-30 (rework) boost so com booster real (template):
+			-- LeftShift sem booster e inerte na Sim (Input so bind com booster).
+			local wantBoost = flyCapable and (not islNow or islNow >= 1000)
 			if wantBoost and not boostDown then
 				sendKey("LeftShift", true)
 				boostDown = true
@@ -5192,6 +5365,9 @@ local function driveBoatTo(targetPos, timeoutSec)
 			local crossY = fwd.Z * dir.X - fwd.X * dir.Z
 			lastCrossY = crossY
 			local desiredSteer = crossY < -0.12 and "D" or crossY > 0.12 and "A" or nil
+			if probeSteer and os.clock() < probeSteerUntil then
+				desiredSteer = probeSteer
+			end
 			if desiredSteer ~= steerKey then
 				local nowSteer = os.clock()
 				local isFlip = steerKey ~= nil and desiredSteer ~= nil and desiredSteer ~= steerKey
@@ -5936,7 +6112,7 @@ end
 
 -- PATCH: 2026-12-30 (revisao3) clique em botao/label de dialogo por texto
 -- exato (padrao clickDialogueAbilities) p/ o fluxo oficial do portal.
-local function clickGuiText(wantLower, timeoutSec, tag)
+Panel.clickGuiText = function(wantLower, timeoutSec, tag)
 	local t0 = os.clock()
 	local lastSamples = {}
 	while os.clock() - t0 < timeoutSec and not Run.stop and not FarmStop.stop do
@@ -5949,14 +6125,17 @@ local function clickGuiText(wantLower, timeoutSec, tag)
 				if (d:IsA("TextButton") or d:IsA("TextLabel")) and d.Visible then
 					local txt = tostring(d.Text or "")
 					local norm = string.lower(string.gsub(txt, "%s+", ""))
-					if norm == wantLower and not genericPos then
+					if norm == wantLower and not dialoguePos then
 						local ok, pos = pcall(function()
 							return d.AbsolutePosition + d.AbsoluteSize / 2
 						end)
 						if ok and pos then
-							genericPos, genericName = pos, d.Name
-							-- PATCH: 2026-12-30 (revisao3) preferir match dentro
-							-- da GUI de dialogo (ancestral "Dialogue") a homonimo.
+							if not genericPos then
+								genericPos, genericName = pos, d.Name
+							end
+							-- PATCH: 2026-12-30 (rework review) ancestral checado
+							-- em TODO match ate achar o de dialogo (antes so o
+							-- primeiro match era avaliado e travava a preferencia).
 							local o, inDialogue = d.Parent, false
 							while o do
 								if string.find(string.lower(o.Name), "ialog", 1, true) then
@@ -5967,6 +6146,7 @@ local function clickGuiText(wantLower, timeoutSec, tag)
 							end
 							if inDialogue then
 								dialoguePos, dialogueName = pos, d.Name
+								break
 							end
 						end
 					elseif #samples < 12 and txt ~= "" and d:IsA("TextButton") then
@@ -6094,8 +6274,8 @@ local function returnFromSubmerged(targetPos)
 					return rE ~= nil and rE.Position.Y > -200
 				end
 				local clickedDest = false
-				if clickGuiText("travel", 6, "travel") then
-					clickedDest = clickGuiText(string.lower(string.gsub(tostring(best.Name), "%s+", "")), 8, "destino")
+				if Panel.clickGuiText("travel", 6, "travel") then
+					clickedDest = Panel.clickGuiText(string.lower(string.gsub(tostring(best.Name), "%s+", "")), 8, "destino")
 				end
 				-- PATCH: 2026-12-30 (revisao3) clique enviado != registrado:
 				-- 6s de prova rapida; sem superficie, fallback direto ja aqui.
@@ -6528,11 +6708,17 @@ local function fireHit(focusModel, opts)
 	if #targets == 0 then
 		return false
 	end
-	pcall(function()
+	-- PATCH: 2026-12-30 (rework) honesto: erro no FireServer = false (o burst
+	-- re-engaja em vez de achar que bateu); log throttled p/ nao spammar.
+	local okHit, errHit = pcall(function()
 		RE_RegisterAttack:FireServer(2e-09)
 		RE_RegisterHit:FireServer(targets[1][2], targets)
 	end)
-	return true
+	if not okHit and os.clock() - (fireHit._lastErr or 0) > 5 then
+		fireHit._lastErr = os.clock()
+		log("fireHit erro: " .. tostring(errHit))
+	end
+	return okHit
 end
 
 local function vimClick()
@@ -6682,6 +6868,7 @@ local function farmUntil(check, label, opts)
 	local lastNoEnemy = 0
 	local seaIdx, seaNextAt = 0, 0
 	local boatTried = false
+	local lastSpawnSwapAt = 0
 	-- PATCH: 2026-12-30 hoverY estavel por engajamento (antes re-sorteado a
 	-- cada iteracao externa, forcando moveTo a cada burst).
 	local hoverEnemy, hoverYStable = nil, nil
@@ -6695,6 +6882,9 @@ local function farmUntil(check, label, opts)
 			return false, "timeout"
 		end
 		if not alive() then
+			-- PATCH: 2026-12-30 (rework) morte zera o engajamento (hoverEnemy
+			-- velho nao pode guiar o burst pos-respawn).
+			hoverEnemy = nil
 			Panel.action("Aguardando renascer...")
 			task.wait(1.5)
 			continue
@@ -6796,7 +6986,10 @@ local function farmUntil(check, label, opts)
 				local spawn
 				if opts.huntPos then
 					spawn = opts.huntPos
-					if opts.matchNames and (opts.huntPos - root.Position).Magnitude <= 80 then
+					-- PATCH: 2026-12-30 (rework) troca de spawn alternado no max
+					-- 1x/20s (acabou o ping-pong huntPos<->outro a cada ~1,2s).
+					if opts.matchNames and (opts.huntPos - root.Position).Magnitude <= 80 and os.clock() - lastSpawnSwapAt > 20 then
+						lastSpawnSwapAt = os.clock()
 						spawn = otherSpawnForMob(root.Position, opts.matchNames[1]) or opts.huntPos
 					end
 				elseif opts.matchNames then
@@ -6896,7 +7089,7 @@ local function farmUntil(check, label, opts)
 
 		local burstEnd = os.clock() + (opts.burst or 1.4)
 		local savedCam = FruitClickOn and aimCamAt(epos) or nil
-		while os.clock() < burstEnd and not Run.stop and not FarmStop.stop do
+		while os.clock() < burstEnd and not Run.stop and not FarmStop.stop and alive() do
 			if not enemy.Parent then
 				break
 			end
@@ -7868,7 +8061,7 @@ local function findQuestGiverNear(pos)
 	if not pos then
 		return nil, nil
 	end
-	local best, bestD, bestName = nil, nil, nil
+	local best, bestD, bestName, bestModel = nil, nil, nil, nil
 	for _, entry in ipairs({ { Workspace:FindFirstChild("NPCs"), "WS" }, { ReplicatedStorage:FindFirstChild("NPCs"), "RS" } }) do
 		local folder = entry[1]
 		if folder then
@@ -7880,14 +8073,14 @@ local function findQuestGiverNear(pos)
 					if ok then
 						local d = (cf.Position - pos).Magnitude
 						if not bestD or d < bestD then
-							best, bestD, bestName = cf.Position, d, m.Name
+							best, bestD, bestName, bestModel = cf.Position, d, m.Name, m
 						end
 					end
 				end
 			end
 		end
 	end
-	return best, bestName
+	return best, bestName, bestModel
 end
 
 local function pickQuest(level)
@@ -8018,7 +8211,81 @@ end
 -- PATCH: 2026-12-30 (revisao2) ignora CrewName ("1/25" da tripulacao casava
 -- primeiro e poluía poll/qdone — log 09:32:08) e, com expectNeed, so aceita
 -- label cujo denominador e o da quest esperada.
-local qpWideAt, qpWideNeed, qpWideCur, qpWideLbl = -10, nil, nil, nil
+local qpWide = { at = -10 }
+
+-- PATCH: 2026-12-30 (rework) espelho QuestUpdate (server->client; o
+-- QuestController do jogo escuta o mesmo remote): guarda o ultimo payload e
+-- extrai (cur,need) por expectNeed. Shape do payload = DESCONHECIDO ate o
+-- log provar — as 3 primeiras chegadas sao logadas com keys/tipos.
+local questMirror = { raw = nil, at = 0, seen = 0 }
+
+questMirror.extract = function(expectNeed)
+	local raw = questMirror.raw
+	if type(raw) ~= "table" or os.clock() - questMirror.at > 15 then
+		return nil, nil
+	end
+	local found = nil
+	local function walk(t, depth)
+		if depth > 4 or found then
+			return
+		end
+		local vals = {}
+		for _, v in pairs(t) do
+			if type(v) == "number" then
+				vals[#vals + 1] = v
+			elseif type(v) == "table" then
+				walk(v, depth + 1)
+				if found then
+					return
+				end
+			end
+		end
+		for i = 1, #vals do
+			for j = 1, #vals do
+				if i ~= j and vals[j] == expectNeed and vals[i] >= 0 and vals[i] <= expectNeed then
+					found = { vals[i], vals[j] }
+					return
+				end
+			end
+		end
+	end
+	walk(raw, 0)
+	if found then
+		return found[1], found[2]
+	end
+	return nil, nil
+end
+
+do
+	local qu = Remotes:WaitForChild("QuestUpdate", 10)
+	if qu then
+		qu.OnClientEvent:Connect(function(...)
+			local args = { ... }
+			questMirror.raw = (#args == 1 and args[1]) or args
+			questMirror.at = os.clock()
+			questMirror.seen = questMirror.seen + 1
+			if questMirror.seen <= 3 then
+				local parts = {}
+				for i = 1, math.min(#args, 4) do
+					local v = args[i]
+					if type(v) == "table" then
+						local keys = {}
+						for k2 in pairs(v) do
+							table.insert(keys, tostring(k2))
+							if #keys >= 10 then
+								break
+							end
+						end
+						table.insert(parts, "table{" .. table.concat(keys, ",") .. "}")
+					else
+						table.insert(parts, type(v) .. "=" .. string.sub(tostring(v), 1, 40))
+					end
+				end
+				log("AutoFarm QuestUpdate payload #" .. questMirror.seen .. ": " .. table.concat(parts, " | "))
+			end
+		end)
+	end
+end
 
 local function questProgress(expectNeed)
 	local function scan(container)
@@ -8073,16 +8340,25 @@ local function questProgress(expectNeed)
 			return c, n, lbl
 		end
 	end
+	-- PATCH: 2026-12-30 (rework review) espelho so como FALLBACK apos os
+	-- scans de label: extracao heuristica por par numerico nao tem precedencia
+	-- sobre o label visivel (podia autorizar abandono com campo alheio).
+	if expectNeed ~= nil then
+		local mc, mn = questMirror.extract(expectNeed)
+		if mc ~= nil then
+			return mc, mn, "QuestUpdate"
+		end
+	end
 	if expectNeed ~= nil then
 		-- PATCH: 2026-12-30 (revisao3) scan largo do PlayerGui throttled (2s,
 		-- cache por expectNeed): poll de 0,4s nao revarre a GUI inteira.
-		if qpWideNeed == expectNeed and os.clock() - qpWideAt < 2 then
-			if qpWideCur ~= nil then
-				return qpWideCur, expectNeed, qpWideLbl
+		if qpWide.need == expectNeed and os.clock() - qpWide.at < 2 then
+			if qpWide.cur ~= nil then
+				return qpWide.cur, expectNeed, qpWide.lbl
 			end
 		else
 			local c, n, lbl = scan(pg)
-			qpWideAt, qpWideNeed, qpWideCur, qpWideLbl = os.clock(), expectNeed, c, lbl
+			qpWide.at, qpWide.need, qpWide.cur, qpWide.lbl = os.clock(), expectNeed, c, lbl
 			if c ~= nil then
 				return c, n, lbl
 			end
@@ -8188,10 +8464,11 @@ local function autoFarmLoop()
 		-- ciclo resetando o progresso da quest.
 		local preActiveCur = q and questProgress(q.Count) or nil
 		local questActive = q ~= nil and preActiveCur ~= nil and not forceReaccept
+		local giverModel = nil
 		if pick.Pos and submergedOk and not questActive then
 			local giverPos, giverName = nil, nil
 			if q then
-				giverPos, giverName = findQuestGiverNear(pick.Pos)
+				giverPos, giverName, giverModel = findQuestGiverNear(pick.Pos)
 			end
 			-- PATCH: 2026-12-30 (revisao) chegada ao giver vira gate pela
 			-- distancia MEDIDA apos o hold (distHFinal>6 => retry sem remote).
@@ -8256,8 +8533,13 @@ local function autoFarmLoop()
 		if q then
 			preCur, preNeed = questProgress(q.Count)
 		end
-		local function abandonAndStart()
-			local okAb, errAb = pcall(function()
+		local function abandonAndStart(withAbandon)
+			-- PATCH: 2026-12-30 (rework) nunca abandonar sem prova: abandona so
+			-- com quest provadamente cheia/errada (caller decide); sem prova,
+			-- StartQuest direto (recusa vira log, nao reset de progresso).
+			local okAb, errAb = true, withAbandon == false and "skipped(no-proof)" or nil
+			if withAbandon ~= false then
+			okAb, errAb = pcall(function()
 				CommF:InvokeServer("AbandonQuest")
 			end)
 			if not okAb then
@@ -8272,6 +8554,7 @@ local function autoFarmLoop()
 					Panel.action("Auto Farm: AbandonQuest falhou 2x — aceite incerto, logando p/ conferencia.")
 				end
 			end
+			end -- fim withAbandon
 			task.wait(0.15)
 			local okSq, res = pcall(function()
 				return CommF:InvokeServer("StartQuest", q.Name, q.Idx)
@@ -8328,7 +8611,19 @@ local function autoFarmLoop()
 		-- PATCH: 2026-12-30 (revisao) sem remote de quest apos stop; entrada so
 		-- forca re-aceite/se-marca com label validado (need==q.Count).
 		if q and not questActive and not AF.stop and not FarmStop.stop and not Run.stop then
-			abandonAndStart()
+			-- PATCH: 2026-12-30 (rework) sessao oficial antes do direto:
+			-- OnTalkToNPC(modelo) abre o dialogo como o jogo faz; StartQuest
+			-- direto segue como caminho provado em runtime (fallback).
+			if giverModel then
+				local okTalk, errTalk = pcall(function()
+					OnTalkToNPC:FireServer(giverModel)
+				end)
+				log(("AutoFarm OnTalkToNPC giver ok=%s err=%s"):format(tostring(okTalk), tostring(errTalk)))
+				task.wait(0.8)
+			end
+			local provenFull = preCur ~= nil and preCur >= q.Count
+			local shouldAbandon = forceReaccept or provenFull
+			abandonAndStart(shouldAbandon)
 			pollQuestReset("startquest")
 			forceReaccept = false
 		elseif q and not AF.stop then
