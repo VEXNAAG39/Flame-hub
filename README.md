@@ -4103,21 +4103,25 @@ local function ensureHakis(tag)
 		task.wait(0.3)
 		log(("HAKI Buso recheck tag=%s hasBuso=%s"):format(tostring(tag), tostring(c.Parent ~= nil and c:FindFirstChild("HasBuso") ~= nil)))
 	end
-	local kenOn = false
+	-- PATCH: 2026-12-30 (revisao3) indicadores separados + log de skip: sem
+	-- isso o log de 09:37:42 nao distinguira "Ken ja ativo" de "guard travado".
+	local kenTag, kenAttrP, kenAttrC = false, false, false
 	pcall(function()
-		kenOn = CollectionService:HasTag(c, "Ken")
+		kenTag = CollectionService:HasTag(c, "Ken")
 	end)
-	if not kenOn then
-		pcall(function()
-			kenOn = LocalPlayer:GetAttribute("KenActive") == true
-		end)
-	end
-	if not kenOn then
-		pcall(function()
-			kenOn = c:GetAttribute("KenActive") == true
-		end)
-	end
+	pcall(function()
+		kenAttrP = LocalPlayer:GetAttribute("KenActive") == true
+	end)
+	pcall(function()
+		kenAttrC = c:GetAttribute("KenActive") == true
+	end)
+	local kenOn = kenTag or kenAttrP or kenAttrC
 	local kenDisabled = c:FindFirstChild("KenDisabled") ~= nil
+	if kenOn then
+		log(("HAKI Ken ja ativo tag=%s kenTag=%s kenAttrP=%s kenAttrC=%s"):format(tostring(tag), tostring(kenTag), tostring(kenAttrP), tostring(kenAttrC)))
+	elseif kenDisabled then
+		log(("HAKI Ken bloqueado tag=%s (KenDisabled presente)"):format(tostring(tag)))
+	end
 	if not kenOn and not kenDisabled and CommE then
 		local okK, errK = pcall(function()
 			CommE:FireServer("Ken", true)
@@ -4271,10 +4275,13 @@ local function moveTo(targetPos, speed)
 			end
 			local toGo = targetPos - root.Position
 			local dist = toGo.Magnitude
-			if dist < 2.5 then
+			-- PATCH: 2026-12-30 (revisao3) chegada tolerada de 25 studs (mesma
+			-- da re-medida final): perto do alvo o rubberband mantinha dist
+			-- 4-16 e o stall abortava viagem boa (log 09:38:23-37).
+			if dist <= 25 then
 				break
 			end
-			if dist > lastSegDist - 1 then
+			if dist > 25 and dist > lastSegDist - 1 then
 				stallSegs = stallSegs + 1
 				if stallSegs >= 8 then
 					log(("moveTo stall abort: dist=%d alvo=%s"):format(math.floor(dist), tostring(targetPos)))
@@ -5911,6 +5918,64 @@ local function npcRefPos()
 	return nil
 end
 
+-- PATCH: 2026-12-30 (revisao3) clique em botao/label de dialogo por texto
+-- exato (padrao clickDialogueAbilities) p/ o fluxo oficial do portal.
+local function clickGuiText(wantLower, timeoutSec, tag)
+	local t0 = os.clock()
+	local lastSamples = {}
+	while os.clock() - t0 < timeoutSec and not Run.stop and not FarmStop.stop do
+		local pg = LocalPlayer:FindFirstChild("PlayerGui")
+		local samples = {}
+		local genericPos, genericName = nil, nil
+		local dialoguePos, dialogueName = nil, nil
+		if pg then
+			for _, d in ipairs(pg:GetDescendants()) do
+				if (d:IsA("TextButton") or d:IsA("TextLabel")) and d.Visible then
+					local txt = tostring(d.Text or "")
+					local norm = string.lower(string.gsub(txt, "%s+", ""))
+					if norm == wantLower and not genericPos then
+						local ok, pos = pcall(function()
+							return d.AbsolutePosition + d.AbsoluteSize / 2
+						end)
+						if ok and pos then
+							genericPos, genericName = pos, d.Name
+							-- PATCH: 2026-12-30 (revisao3) preferir match dentro
+							-- da GUI de dialogo (ancestral "Dialogue") a homonimo.
+							local o, inDialogue = d.Parent, false
+							while o do
+								if string.find(string.lower(o.Name), "ialog", 1, true) then
+									inDialogue = true
+									break
+								end
+								o = o.Parent
+							end
+							if inDialogue then
+								dialoguePos, dialogueName = pos, d.Name
+							end
+						end
+					elseif #samples < 12 and txt ~= "" and d:IsA("TextButton") then
+						samples[#samples + 1] = string.sub(txt, 1, 24)
+					end
+				end
+			end
+		end
+		lastSamples = samples
+		local usePos, useName = dialoguePos or genericPos, dialogueName or genericName
+		if usePos then
+			pcall(function()
+				VirtualInputManager:SendMouseButtonEvent(usePos.X, usePos.Y, 0, true, game, 1)
+				task.wait(0.08)
+				VirtualInputManager:SendMouseButtonEvent(usePos.X, usePos.Y, 0, false, game, 1)
+			end)
+			log(("SUBMARINE gui click %s ok want=%s node=%s dialogo=%s"):format(tostring(tag), wantLower, tostring(useName), tostring(dialoguePos ~= nil)))
+			return true
+		end
+		task.wait(0.3)
+	end
+	log(("SUBMARINE gui click %s MISS want=%s botoes=%s"):format(tostring(tag), wantLower, table.concat(lastSamples, " | ")))
+	return false
+end
+
 local function returnFromSubmerged(targetPos)
 	local root0 = hrp()
 	-- PATCH: 2026-12-30 (revisao) sem HRP nao e sucesso: aguarda o personagem
@@ -5935,7 +6000,7 @@ local function returnFromSubmerged(targetPos)
 	-- nao tem sessao de dialogo e o teleporte nao sai do lugar (sintoma:
 	-- preso na ilha submersa). Fallback oficial p/ preso: "LeaveAbnormally"
 	-- no mesmo remote (SubmergedIslandController.RequestLeaveIslandAbnormally).
-	local workerPos, workerName = nil, "Submarine Worker2"
+	local workerPos, workerName, workerModel = nil, "Submarine Worker2", nil
 	for _, folder in ipairs({ Workspace:FindFirstChild("NPCs"), ReplicatedStorage:FindFirstChild("NPCs") }) do
 		if folder and not workerPos then
 			for _, m in ipairs(folder:GetChildren()) do
@@ -5946,6 +6011,7 @@ local function returnFromSubmerged(targetPos)
 					if ok and cf.Position.Y < -100 then
 						workerPos = cf.Position
 						workerName = m.Name
+						workerModel = m
 						break
 					end
 				end
@@ -5967,12 +6033,18 @@ local function returnFromSubmerged(targetPos)
 	-- PATCH: 2026-12-30 (revisao) sem chegada nao invoca dialogo/portal;
 	-- qualquer falha do portal cai no LeaveAbnormally abaixo (nunca return
 	-- prematuro antes dele) e stop nao dispara efeito colateral.
-	if distW <= 60 and not Run.stop and not FarmStop.stop then
-		local okNpc, resNpc = pcall(function()
-			return CommF:InvokeServer("NPC", workerName)
+	if distW <= 60 and workerModel and not Run.stop and not FarmStop.stop then
+		-- PATCH: 2026-12-30 (revisao3) sessao de dialogo pelo remote oficial
+		-- OnTalkToNPC (DialogueController) + cliques Travel/destino na GUI
+		-- p/ o controller invocar InitiateTeleport com sessao. CommF NPC
+		-- sozinho retornava res=false no InitiateTeleport (log 09:38:49).
+		local okTalk, errTalk = pcall(function()
+			if workerModel then
+				OnTalkToNPC:FireServer(workerModel)
+			end
 		end)
-		log(("SUBMARINE return CommF NPC %s ok=%s res=%s"):format(tostring(workerName), tostring(okNpc), tostring(resNpc)))
-		task.wait(0.5)
+		log(("SUBMARINE return OnTalkToNPC ok=%s err=%s worker=%s"):format(tostring(okTalk), tostring(errTalk), tostring(workerName)))
+		task.wait(1.2)
 		local okL, locs = pcall(function()
 			return RF_SubmarineTransportation:InvokeServer("GetAvailableLocations")
 		end)
@@ -5992,26 +6064,43 @@ local function returnFromSubmerged(targetPos)
 			end
 			if best then
 				log(("SUBMARINE return destino=%s distAlvo=%d"):format(tostring(best.Name), math.floor(bestD or -1)))
-				local okT, resT = pcall(function()
-					return RF_SubmarineTransportation:InvokeServer("InitiateTeleport", best)
-				end)
-				log(("SUBMARINE return InitiateTeleport ok=%s type=%s res=%s"):format(tostring(okT), tostring(type(resT)), tostring(resT)))
-				local t = 0
-				repeat
-					task.wait(0.3)
-					t = t + 0.3
-					local rN = hrp()
-					if rN and rN.Position.Y > -200 then
-						break
-					end
-				until t > 20 or Run.stop or FarmStop.stop
-				local rEnd = hrp()
-				local surfaced = rEnd ~= nil and rEnd.Position.Y > -200
-				log(("SUBMARINE return surfaced=%s Y=%s"):format(tostring(surfaced), tostring(rEnd and math.floor(rEnd.Position.Y) or -9999)))
-				if surfaced then
+				local function waitSurfaced(sec)
+					local tw = 0
+					repeat
+						task.wait(0.3)
+						tw = tw + 0.3
+						local rN = hrp()
+						if rN and rN.Position.Y > -200 then
+							return true
+						end
+					until tw > sec or Run.stop or FarmStop.stop
+					local rE = hrp()
+					return rE ~= nil and rE.Position.Y > -200
+				end
+				local clickedDest = false
+				if clickGuiText("travel", 6, "travel") then
+					clickedDest = clickGuiText(string.lower(string.gsub(tostring(best.Name), "%s+", "")), 8, "destino")
+				end
+				-- PATCH: 2026-12-30 (revisao3) clique enviado != registrado:
+				-- 6s de prova rapida; sem superficie, fallback direto ja aqui.
+				if clickedDest and waitSurfaced(6) then
+					log("SUBMARINE return surfaced via GUI destino=" .. tostring(best.Name))
 					task.wait(0.8)
 					return true
 				end
+				if clickedDest then
+					log("SUBMARINE return destino clicado sem resposta em 6s — InitiateTeleport direto")
+				end
+				local okT, resT = pcall(function()
+					return RF_SubmarineTransportation:InvokeServer("InitiateTeleport", best)
+				end)
+				log(("SUBMARINE return InitiateTeleport(direto) ok=%s type=%s res=%s"):format(tostring(okT), tostring(type(resT)), tostring(resT)))
+				if waitSurfaced(20) then
+					log("SUBMARINE return surfaced via direto destino=" .. tostring(best.Name))
+					task.wait(0.8)
+					return true
+				end
+				log("SUBMARINE return surfaced=false apos GUI+direto — LeaveAbnormally")
 			else
 				log("SUBMARINE return: nenhuma location utilizavel na lista — LeaveAbnormally")
 			end
@@ -6019,7 +6108,9 @@ local function returnFromSubmerged(targetPos)
 			log("SUBMARINE return GetAvailableLocations falhou — LeaveAbnormally")
 		end
 	else
-		log("SUBMARINE return worker distante/stop — direto p/ LeaveAbnormally")
+		-- PATCH: 2026-12-30 (revisao3) sem modelo/stop/distante: skip explicito
+		-- da sequencia de dialogo (nunca logar OnTalkToNPC ok em no-op).
+		log(("SUBMARINE return portal pulado distW=%d workerModel=%s stop=%s — LeaveAbnormally"):format(math.floor(distW), tostring(workerModel ~= nil), tostring(Run.stop or FarmStop.stop)))
 	end
 	if Run.stop or FarmStop.stop then
 		return false
@@ -7844,6 +7935,8 @@ end
 -- PATCH: 2026-12-30 (revisao2) ignora CrewName ("1/25" da tripulacao casava
 -- primeiro e poluía poll/qdone — log 09:32:08) e, com expectNeed, so aceita
 -- label cujo denominador e o da quest esperada.
+local qpWideAt, qpWideNeed, qpWideCur, qpWideLbl = -10, nil, nil, nil
+
 local function questProgress(expectNeed)
 	local function scan(container)
 		for _, d in ipairs(container:GetDescendants()) do
@@ -7852,32 +7945,65 @@ local function questProgress(expectNeed)
 				if cur and need then
 					local c, n = tonumber(cur), tonumber(need)
 					if expectNeed == nil or n == expectNeed then
-						return c, n, d.Name
+						-- PATCH: 2026-12-30 (revisao3) ancestral visivel: label
+						-- com frame pai oculto nao conta como progresso atual.
+						local o, vis = d, true
+						while o do
+							if o:IsA("GuiObject") and not o.Visible then
+								vis = false
+								break
+							end
+							if o:IsA("ScreenGui") and not o.Enabled then
+								vis = false
+								break
+							end
+							o = o.Parent
+						end
+						if vis then
+							return c, n, d.Name
+						end
 					end
 				end
 			end
 		end
 		return nil, nil, nil
 	end
+	-- PATCH: 2026-12-30 (revisao3) sem depender de QuestFrame.Visible (poll
+	-- voltava nil/nil — log 09:37:57): labels individuais ja sao checados por
+	-- Visible no scan; ultimo recurso varre o PlayerGui inteiro (so com
+	-- expectNeed, p/ nao casar label estranho de outra GUI).
 	local qf = questFrame()
 	if qf then
-		if not qf.Visible then
-			return nil, nil
-		end
 		local c, n, lbl = scan(qf)
 		if c ~= nil then
 			return c, n, lbl
 		end
-		return nil, nil
 	end
 	local pg = LocalPlayer:FindFirstChild("PlayerGui")
-	local main = pg and pg:FindFirstChild("Main")
-	if not main then
+	if not pg then
 		return nil, nil
 	end
-	local c, n, lbl = scan(main)
-	if c ~= nil then
-		return c, n, lbl
+	local main = pg:FindFirstChild("Main")
+	if main then
+		local c, n, lbl = scan(main)
+		if c ~= nil then
+			return c, n, lbl
+		end
+	end
+	if expectNeed ~= nil then
+		-- PATCH: 2026-12-30 (revisao3) scan largo do PlayerGui throttled (2s,
+		-- cache por expectNeed): poll de 0,4s nao revarre a GUI inteira.
+		if qpWideNeed == expectNeed and os.clock() - qpWideAt < 2 then
+			if qpWideCur ~= nil then
+				return qpWideCur, expectNeed, qpWideLbl
+			end
+		else
+			local c, n, lbl = scan(pg)
+			qpWideAt, qpWideNeed, qpWideCur, qpWideLbl = os.clock(), expectNeed, c, lbl
+			if c ~= nil then
+				return c, n, lbl
+			end
+		end
 	end
 	return nil, nil
 end
@@ -8097,6 +8223,23 @@ local function autoFarmLoop()
 			end
 			local cur, need, lbl = questProgress(q.Count)
 			log(("AutoFarm pollQuestReset timeout tag=%s title=%q progress=%s/%s label=%s"):format(tag, questTitleText(), tostring(cur), tostring(need), tostring(lbl)))
+			-- PATCH: 2026-12-30 (revisao3) dump dos labels visiveis da quest
+			-- p/ localizar onde o progresso mora na GUI atual (nil/nil em 09:37:57).
+			local shown = 0
+			local pgDbg = LocalPlayer:FindFirstChild("PlayerGui")
+			for _, container in ipairs({ questFrame(), pgDbg and pgDbg:FindFirstChild("Main") }) do
+				if container and shown < 14 then
+					for _, d in ipairs(container:GetDescendants()) do
+						if shown >= 14 then
+							break
+						end
+						if d:IsA("TextLabel") and d.Visible and (d.Text or "") ~= "" then
+							shown = shown + 1
+							log(("AutoFarm pollQuestReset guiLabel %s text=%q"):format(d.Name, string.sub(d.Text, 1, 60)))
+						end
+					end
+				end
+			end
 			return false
 		end
 		-- PATCH: 2026-12-30 (revisao) sem remote de quest apos stop; entrada so
