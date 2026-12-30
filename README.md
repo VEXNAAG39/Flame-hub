@@ -4101,7 +4101,23 @@ local function ensureHakis(tag)
 		end)
 		log(("HAKI Buso ativado tag=%s ok=%s res=%s"):format(tostring(tag), tostring(okB), tostring(resB)))
 		task.wait(0.3)
-		log(("HAKI Buso recheck tag=%s hasBuso=%s"):format(tostring(tag), tostring(c.Parent ~= nil and c:FindFirstChild("HasBuso") ~= nil)))
+		local hasB2 = c.Parent ~= nil and c:FindFirstChild("HasBuso") ~= nil
+		log(("HAKI Buso recheck tag=%s hasBuso=%s"):format(tostring(tag), tostring(hasB2)))
+		-- PATCH: 2026-12-30 (revisao4) recheck falso pode ser so lag de
+		-- replicacao com o 1o invoke ja valendo: rele de novo em ~1,5s e so
+		-- entao retry (evita desligar se o remote alternar estado).
+		if not hasB2 and c.Parent ~= nil then
+			task.wait(1.2)
+			local hasB3 = c.Parent ~= nil and c:FindFirstChild("HasBuso") ~= nil
+			log(("HAKI Buso recheck2 tag=%s hasBuso=%s"):format(tostring(tag), tostring(hasB3)))
+			if not hasB3 and c.Parent ~= nil then
+				local okB2, resB2 = pcall(function()
+					return CommF:InvokeServer("Buso")
+				end)
+				task.wait(0.4)
+				log(("HAKI Buso retry tag=%s ok=%s res=%s hasBuso=%s"):format(tostring(tag), tostring(okB2), tostring(resB2), tostring(c.Parent ~= nil and c:FindFirstChild("HasBuso") ~= nil)))
+			end
+		end
 	end
 	-- PATCH: 2026-12-30 (revisao3) indicadores separados + log de skip: sem
 	-- isso o log de 09:37:42 nao distinguira "Ken ja ativo" de "guard travado".
@@ -6670,6 +6686,8 @@ local function farmUntil(check, label, opts)
 	-- cada iteracao externa, forcando moveTo a cada burst).
 	local hoverEnemy, hoverYStable = nil, nil
 	local descendFails = 0
+	local stuckPos, stuckAt = nil, 0
+	local antiPinLastAt = 0
 
 	while not Run.stop and not FarmStop.stop do
 		if os.clock() > deadline then
@@ -6696,6 +6714,55 @@ local function farmUntil(check, label, opts)
 			matchNames = opts.matchNames,
 			sea = opts.sea,
 		})
+		-- PATCH: 2026-12-30 (revisao4) catch de "pinado dentro da geometria"
+		-- (video 35s: preso em canto de parede, quest 0/8 sem matar): HRP
+		-- parado >6s COM inimigo no alcance E embutido em part solida do
+		-- mapa (exclui parts da personagem e do inimigo) => solta e volta ao spawn.
+		-- Hover legitimo parado nao esta embutido, nao dispara.
+		do
+			local rNow = hrp()
+			if rNow then
+				if not stuckPos or (rNow.Position - stuckPos).Magnitude > 8 then
+					stuckPos, stuckAt = rNow.Position, os.clock()
+				elseif enemy and os.clock() - stuckAt > 6 then
+					local chEmb = char()
+					local embedded = false
+					local okEmb, parts = pcall(function()
+						return Workspace:GetPartsInPart(Region3.new(rNow.Position - Vector3.new(3, 3, 3), rNow.Position + Vector3.new(3, 3, 3)), {})
+					end)
+					if okEmb and parts then
+						-- PATCH: 2026-12-30 (revisao4) so conta part que CONTEM o
+						-- centro do HRP (OBB), nao qualquer solida na caixa +-3:
+						-- hover indoor legitimo perto de teto nao e pin.
+						for _, p in ipairs(parts) do
+							if p:IsA("BasePart") and p.ClassName ~= "Terrain" and p.CanCollide and not (chEmb and p:IsDescendantOf(chEmb)) and not (enemy and p:IsDescendantOf(enemy)) then
+								local rel = p.CFrame:PointToObjectSpace(rNow.Position)
+								local hs = p.Size / 2
+								if math.abs(rel.X) <= hs.X and math.abs(rel.Y) <= hs.Y and math.abs(rel.Z) <= hs.Z then
+									embedded = true
+									break
+								end
+							end
+						end
+					end
+					if embedded and os.clock() - antiPinLastAt > 30 then
+						antiPinLastAt = os.clock()
+						log("farmUntil pinado em geometria — reposicionando ao spawn")
+						releaseHover()
+						local rp = opts.huntPos or targetAlivePos(enemy) or rNow.Position
+						if rp.Y < -100 then
+							moveToStepped(rp + Vector3.new(0, 12, 0))
+						else
+							moveTo(rp + Vector3.new(0, 12, 0))
+						end
+						stuckPos, stuckAt = nil, 0
+					else
+						-- reavalia so apos novo intervalo (sem custo por iteracao)
+						stuckAt = os.clock()
+					end
+				end
+			end
+		end
 		if not enemy then
 			if opts.sea then
 				if opts.boat and not boatTried then
@@ -7848,8 +7915,24 @@ end
 
 local function travelSubmerged()
 	local root0 = hrp()
-	if root0 and root0.Position.Y < -200 then
-		log("SUBMARINE already submerged (Y<-200) — skipping portal")
+	-- PATCH: 2026-12-30 (revisao4) so conta como "chegou" em Y<-1000 (interior
+	-- da ilha): Y<-200 sozinho casava no meio do transito do teleporte e o
+	-- farmUntil disparava needSubmerged falso no mesmo segundo (09:44:26).
+	-- (revisao4b) alternativa p/ spawn raso: Y<-200 com XZ perto da ilha.
+	local function arrivedDeep(r)
+		if not r then
+			return false
+		end
+		if r.Position.Y < -1000 then
+			return true
+		end
+		if r.Position.Y < -200 and (Vector3.new(r.Position.X, 0, r.Position.Z) - Vector3.new(11427.92, 0, 9726.24)).Magnitude < 6000 then
+			return true
+		end
+		return false
+	end
+	if arrivedDeep(root0) then
+		log("SUBMARINE already submerged (Y<-1000) — skipping portal")
 		return true
 	end
 	local function findWorker()
@@ -7904,14 +7987,14 @@ local function travelSubmerged()
 		task.wait(0.3)
 		t = t + 0.3
 		local rN = hrp()
-		if rN and rN.Position.Y < -200 then
+		if arrivedDeep(rN) then
 			break
 		end
-	until t > 20 or Run.stop or FarmStop.stop
+	until t > 30 or Run.stop or FarmStop.stop
 	local rEnd = hrp()
-	if rEnd and rEnd.Position.Y < -200 then
+	if arrivedDeep(rEnd) then
 		task.wait(1)
-		log("SUBMARINE arrived (Y<-200)")
+		log("SUBMARINE arrived (Y<-1000)")
 		return true
 	end
 	log(("SUBMARINE travel nao chegou (Y=%s)"):format(tostring(rEnd and math.floor(rEnd.Position.Y) or -9999)))
