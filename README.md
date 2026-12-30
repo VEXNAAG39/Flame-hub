@@ -4126,33 +4126,131 @@ RunService.Heartbeat:Connect(function()
 	end
 end)
 
+local function setCharCollide(on)
+	local c = char()
+	if not c then
+		return nil
+	end
+	local saved = {}
+	for _, p in ipairs(c:GetChildren()) do
+		if p:IsA("BasePart") then
+			saved[p] = p.CanCollide
+			pcall(function()
+				p.CanCollide = on
+			end)
+		end
+	end
+	return saved
+end
+
+local function restoreCharCollide(saved)
+	if not saved then
+		return
+	end
+	for p, v in pairs(saved) do
+		pcall(function()
+			p.CanCollide = v
+		end)
+	end
+end
+
+local moveToBusy = false
+
 local function moveTo(targetPos, speed)
-	if not alive() then
+	-- PATCH: 2026-12-30 (revisao) trava anti-concorrencia (Run+AF nao dividem
+	-- Anchor/CanCollide), travessia em pcall com cleanup garantido, stall/
+	-- deadline/cap de segmentos, stops de Run E Farm, HoverHold=false na
+	-- entrada (Moving cobre o pin; true so apos chegada confirmada).
+	if moveToBusy or not alive() then
 		return false
 	end
 	HoverHold = false
-	local a = ensureAnchor()
-	local root = hrp()
-	local dist = (targetPos - root.Position).Magnitude
-	if dist < 2.5 then
-		return true
+	moveToBusy = true
+	local savedCollide = nil
+	local result = false
+	local function cleanup()
+		restoreCharCollide(savedCollide)
+		savedCollide = nil
+		Moving = false
+		moveToBusy = false
 	end
-	local spd = speed or (dist <= 15 and CFG.TweenSpeedNear or CFG.TweenSpeedFar)
-	local dur = math.max(dist / spd, 0.12)
-	a.CFrame = root.CFrame
-	Moving = true
-	local tw = TweenService:Create(a, TweenInfo.new(dur, Enum.EasingStyle.Linear), { CFrame = CFrame.new(targetPos) })
-	tw:Play()
-	while tw.PlaybackState == Enum.PlaybackState.Playing do
-		if Run.stop or not alive() then
-			tw:Cancel()
-			Moving = false
-			return false
+	local okTrav, travErr = pcall(function()
+		local a = ensureAnchor()
+		local root = hrp()
+		if not root then
+			return
 		end
-		task.wait(0.07)
+		local dist0 = (targetPos - root.Position).Magnitude
+		if dist0 < 2.5 then
+			a.CFrame = root.CFrame
+			result = true
+			return
+		end
+		local spd = speed or (dist0 <= 15 and CFG.TweenSpeedNear or CFG.TweenSpeedFar)
+		savedCollide = setCharCollide(false)
+		local stepLen = 60
+		local segCount = 0
+		local stallSegs = 0
+		local lastSegDist = dist0
+		local deadline = os.clock() + math.max(dist0 / spd * 3, 60) + 30
+		while true do
+			segCount = segCount + 1
+			root = hrp()
+			if not root or Run.stop or FarmStop.stop or not alive() or segCount > 600 or os.clock() > deadline then
+				return
+			end
+			local toGo = targetPos - root.Position
+			local dist = toGo.Magnitude
+			if dist < 2.5 then
+				break
+			end
+			if dist > lastSegDist - 1 then
+				stallSegs = stallSegs + 1
+				if stallSegs >= 8 then
+					log(("moveTo stall abort: dist=%d alvo=%s"):format(math.floor(dist), tostring(targetPos)))
+					return
+				end
+			else
+				stallSegs = 0
+			end
+			lastSegDist = dist
+			local segPos = dist > stepLen and (root.Position + toGo.Unit * stepLen) or targetPos
+			local segDist = (segPos - root.Position).Magnitude
+			a.CFrame = root.CFrame
+			Moving = true
+			local tw = TweenService:Create(a, TweenInfo.new(math.max(segDist / spd, 0.12), Enum.EasingStyle.Linear), { CFrame = CFrame.new(segPos) })
+			tw:Play()
+			while tw.PlaybackState == Enum.PlaybackState.Playing do
+				if Run.stop or FarmStop.stop or not alive() then
+					tw:Cancel()
+					return
+				end
+				task.wait(0.07)
+			end
+			Moving = false
+			task.wait()
+		end
+		-- re-medida 1 frame depois (Heartbeat ja pinou o HRP no Anchor)
+		task.wait()
+		root = hrp()
+		if root then
+			local fd = (targetPos - root.Position).Magnitude
+			if fd > 25 then
+				log(("moveTo nao chegou: distFinal=%d alvo=%s"):format(math.floor(fd), tostring(targetPos)))
+				return
+			end
+			a.CFrame = CFrame.new(targetPos)
+			result = true
+		end
+	end)
+	if not okTrav then
+		log("moveTo erro interno: " .. tostring(travErr))
 	end
-	Moving = false
-	return true
+	cleanup()
+	if result then
+		HoverHold = true
+	end
+	return result
 end
 
 local function moveToStepped(targetPos, step)
@@ -4162,7 +4260,7 @@ local function moveToStepped(targetPos, step)
 		return false
 	end
 	local guard = 0
-	while (targetPos - root.Position).Magnitude > step and guard < 40 and not Run.stop and alive() do
+	while (targetPos - root.Position).Magnitude > step and guard < 40 and not Run.stop and not FarmStop.stop and alive() do
 		guard = guard + 1
 		local dir = targetPos - root.Position
 		local mid = root.Position + dir.Unit * step
@@ -4538,6 +4636,8 @@ local function ensureBoatSeated()
 	return nil
 end
 
+local boatGateCacheSeat, boatGateCacheAt = nil, 0
+
 local function driveBoatTo(targetPos, timeoutSec)
 	local seat = Boat.seat
 	if not seat or not seat.Parent then
@@ -4547,6 +4647,54 @@ local function driveBoatTo(targetPos, timeoutSec)
 	local h0 = hum()
 	if not h0 or not h0.Sit then
 		log("BOAT drive abort: not seated sit=" .. tostring(h0 and h0.Sit))
+		return false
+	end
+	-- PATCH: 2026-12-30 gate de entrada: aguardar ocupante+ServerSeated
+	-- (timeout 15s, fallback prossegue) ANTES dos relogios de stuck/respawn.
+	-- Decompile: sem predictor (modo server-driven) o cliente nem envia
+	-- input; contar janelas de stuck com o gate fechado disparava unstick
+	-- espurio. Ocupante confirmado nao prova modo, so evita o pior caso.
+	releaseHover()
+	local gateOpen = false
+	-- PATCH: 2026-12-30 (revisao) cache do gate por seat (120s): se ocupante
+	-- nunca replica neste modo, nao pagar +15s em toda chamada de drive.
+	if boatGateCacheSeat == seat and os.clock() - boatGateCacheAt < 120 then
+		gateOpen = true
+		log("BOAT drive gate cached seat=" .. tostring(seat.Name))
+	end
+	do
+		local tGate = os.clock()
+		local occOk = false
+		while os.clock() - tGate < 15 and not Run.stop and not FarmStop.stop and not gateOpen do
+			if not seat.Parent then
+				break
+			end
+			occOk = false
+			pcall(function()
+				occOk = seat:GetAttribute("ServerSeatOccupant") == LocalPlayer.UserId
+			end)
+			if occOk and isServerSeatedNow() then
+				gateOpen = true
+				break
+			end
+			task.wait(0.3)
+		end
+		if not gateOpen then
+			pcall(function()
+				occOk = seat:GetAttribute("ServerSeatOccupant") == LocalPlayer.UserId
+			end)
+		end
+		log(("BOAT drive gate occupant=%s serverSeated=%s gateOpen=%s esperou=%ds"):format(tostring(occOk), tostring(isServerSeatedNow()), tostring(gateOpen), math.floor(os.clock() - tGate)))
+		if gateOpen then
+			boatGateCacheSeat = seat
+			boatGateCacheAt = os.clock()
+		end
+	end
+	-- PATCH: 2026-12-30 (revisao) recheck pos-gate: sair do barco/destruir o
+	-- seat durante a espera aborta antes de qualquer tecla.
+	local hG = hum()
+	if not seat.Parent or not hG or not hG.Sit then
+		log("BOAT drive abort pos-gate: seatParent=" .. tostring(seat.Parent ~= nil) .. " sit=" .. tostring(hG and hG.Sit))
 		return false
 	end
 	local function sendKey(key, down)
@@ -4696,6 +4844,7 @@ local function driveBoatTo(targetPos, timeoutSec)
 	local boostDown = true
 	local lastSpdWin = 0
 	local driveStartAt = os.clock()
+	local lastWRepressAt = driveStartAt
 	local deadline = os.clock() + effTimeout
 	while not Run.stop and not FarmStop.stop and os.clock() < deadline do
 		if not seat.Parent then
@@ -4728,7 +4877,13 @@ local function driveBoatTo(targetPos, timeoutSec)
 		local currentTarget = (routeMode == "exit" and exitWP) or targetPos
 		if os.clock() - lastTickLogAt >= 5 then
 			lastTickLogAt = os.clock()
-			log(("BOAT drive tick route=%s dist=%d alt=%d moved=%d spd=%d isl=%s stuck=%d cross=%.2f wp=%s"):format(routeMode, math.floor(flatDist), math.floor(seatPos.Y), math.floor((seatPos - startSeatPos).Magnitude), math.floor(lastSpdWin), tostring(islNow and math.floor(islNow) or -1), stuckCount, lastCrossY, tostring((routeMode == "exit" and exitWP) and math.floor((exitWP - seatPos).Magnitude) or -1)))
+			-- PATCH: 2026-12-30 tick com gate/occupant/teclas p/ discriminar
+			-- gate de modo x rampa x colisao no proximo log.
+			local occTick = false
+			pcall(function()
+				occTick = seat:GetAttribute("ServerSeatOccupant") == LocalPlayer.UserId
+			end)
+			log(("BOAT drive tick route=%s dist=%d alt=%d moved=%d spd=%d isl=%s stuck=%d cross=%.2f wp=%s occ=%s srv=%s w=%s boost=%s steer=%s"):format(routeMode, math.floor(flatDist), math.floor(seatPos.Y), math.floor((seatPos - startSeatPos).Magnitude), math.floor(lastSpdWin), tostring(islNow and math.floor(islNow) or -1), stuckCount, lastCrossY, tostring((routeMode == "exit" and exitWP) and math.floor((exitWP - seatPos).Magnitude) or -1), tostring(occTick), tostring(isServerSeatedNow()), tostring(wDown), tostring(boostDown), tostring(steerKey)))
 		end
 		if routeMode == "target" and islNow and islNow < 400 then
 			routeMode = "exit"
@@ -4766,12 +4921,15 @@ local function driveBoatTo(targetPos, timeoutSec)
 			if lastSpdWin > peakSpd then
 				peakSpd = lastSpdWin
 			end
-			local noProgress = lastStuckDist ~= nil and flatDist >= lastStuckDist - 10
+			-- PATCH: 2026-12-30 1a janela (8s) tambem conta como imobilidade
+			-- (antes lastStuckDist=nil zerava o contador; 1o unstick so aos 24s).
+			local noProgress = lastStuckDist == nil or flatDist >= lastStuckDist - 10
 			if movedWindow < 20 and flatDist > 500 and noProgress then
 				immobileWindows = immobileWindows + 1
 			else
 				immobileWindows = 0
 			end
+			local respawnedNow = false
 			if not respawnTried and (seatPos - startSeatPos).Magnitude < 50 and os.clock() - driveStartAt > 20 then
 				respawnTried = true
 				log("BOAT drive frozen at spawn — respawning boat")
@@ -4820,6 +4978,7 @@ local function driveBoatTo(targetPos, timeoutSec)
 						lastStuckPos = seat.Position
 						lastStuckDist = nil
 						immobileWindows = 0
+						respawnedNow = true
 						local islR = islandDistAt(seat.Position)
 						routeMode = (islR and islR < 800) and "exit" or "target"
 						exitWP = routeMode == "exit" and computeExitWP(seat.Position, targetPos) or nil
@@ -4832,15 +4991,22 @@ local function driveBoatTo(targetPos, timeoutSec)
 				end
 				lastStuckAt = os.clock()
 			end
-			if immobileWindows >= 2 and os.clock() >= unstickUntil then
+			if immobileWindows >= 1 and os.clock() >= unstickUntil then
 				stuckCount = stuckCount + 1
 				immobileWindows = 0
 				unstickUntil = os.clock() + 8
 				unstickSide = lastCrossY < 0 and "A" or "D"
 				log(("BOAT drive stuck #%d moved8=%d isl=%s dist=%d -> unstick reverse+steer %s"):format(stuckCount, math.floor(movedWindow), tostring(islNow and math.floor(islNow) or -1), math.floor(flatDist), tostring(unstickSide)))
 			end
-			lastStuckPos = seatPos
-			lastStuckDist = flatDist
+			-- PATCH: 2026-12-30 (revisao) pos-respawn a janela mede do seat novo,
+			-- nao sobrescreve com o seatPos do barco destruido no topo da iteracao.
+			if respawnedNow then
+				lastStuckPos = seat.Position
+				lastStuckDist = nil
+			else
+				lastStuckPos = seatPos
+				lastStuckDist = flatDist
+			end
 			lastStuckAt = os.clock()
 		end
 		if os.clock() < unstickUntil then
@@ -4879,6 +5045,12 @@ local function driveBoatTo(targetPos, timeoutSec)
 			elseif not wantBoost and boostDown then
 				sendKey("LeftShift", false)
 				boostDown = false
+			end
+			-- PATCH: 2026-12-30 re-pressao idempotente de W nos primeiros
+			-- 20s (keydown inicial pode se perder antes do predictor existir).
+			if wDown and os.clock() - driveStartAt < 20 and os.clock() - lastWRepressAt >= 2 then
+				lastWRepressAt = os.clock()
+				sendKey("W", true)
 			end
 		end
 		local anchor = ensureAnchor()
@@ -6239,6 +6411,9 @@ local function farmUntil(check, label, opts)
 	local lastNoEnemy = 0
 	local seaIdx, seaNextAt = 0, 0
 	local boatTried = false
+	-- PATCH: 2026-12-30 hoverY estavel por engajamento (antes re-sorteado a
+	-- cada iteracao externa, forcando moveTo a cada burst).
+	local hoverEnemy, hoverYStable = nil, nil
 
 	while not Run.stop and not FarmStop.stop do
 		if os.clock() > deadline then
@@ -6342,15 +6517,19 @@ local function farmUntil(check, label, opts)
 			task.wait(0.1)
 			continue
 		end
-		local hoverY = CFG.Hover + rand(0, 4)
-		if opts.hoverY then
-			hoverY = opts.hoverY + rand(0, 6)
-		else
-			local parentName = enemy.Parent and enemy.Parent.Name or ""
-			if parentName == "SeaBeasts" or parentName == "SeaEvents" or not enemy:FindFirstChildOfClass("Humanoid") then
-				hoverY = 30 + rand(0, 6)
+		if enemy ~= hoverEnemy then
+			hoverEnemy = enemy
+			hoverYStable = CFG.Hover + rand(0, 4)
+			if opts.hoverY then
+				hoverYStable = opts.hoverY + rand(0, 6)
+			else
+				local parentName = enemy.Parent and enemy.Parent.Name or ""
+				if parentName == "SeaBeasts" or parentName == "SeaEvents" or not enemy:FindFirstChildOfClass("Humanoid") then
+					hoverYStable = 30 + rand(0, 6)
+				end
 			end
 		end
+		local hoverY = hoverYStable
 		local hoverCf = hoverCFrame(epos, root.Position, hoverY)
 		if (hoverCf.Position - root.Position).Magnitude > 7 then
 			Panel.action(label .. " · voando até " .. enemy.Name)
@@ -6359,9 +6538,19 @@ local function farmUntil(check, label, opts)
 			else
 				moveTo(hoverCf.Position)
 			end
-			sleepRand(0.05, 0.16)
 		end
+		-- PATCH: 2026-12-30 (revisao) hoverCf recalculado pos-voo: o inimigo
+		-- pode ter andado durante o moveTo; hold no ponto velho pinava errado.
+		local engNow = enemy:FindFirstChild("Engine")
+		local eposNow = (engNow and engNow.Position) or targetAlivePos(enemy)
+		local rootNow = hrp()
+		if eposNow and rootNow then
+			hoverCf = hoverCFrame(eposNow, rootNow.Position, hoverY)
+		end
+		-- PATCH: 2026-12-30 hold antes de dormir (antes: sleepRand com
+		-- Moving=false e HoverHold=false -> queda visivel a cada burst).
 		holdPosition(hoverCf)
+		sleepRand(0.05, 0.16)
 
 		local burstEnd = os.clock() + (opts.burst or 1.4)
 		local savedCam = FruitClickOn and aimCamAt(epos) or nil
@@ -6381,8 +6570,12 @@ local function farmUntil(check, label, opts)
 			if r2 then
 				local cf2 = hoverCFrame(epos2, r2.Position, hoverY)
 				local a = ensureAnchor()
-				a.CFrame = cf2
-				r2.CFrame = cf2
+				-- PATCH: 2026-12-30 deadband de 2 studs no re-pin do burst
+				-- (antes teleportava Anchor+HRP a cada hit, sem amortecer).
+				if (cf2.Position - a.CFrame.Position).Magnitude > 2 then
+					a.CFrame = cf2
+					r2.CFrame = cf2
+				end
 			end
 			if opts.bringMob then
 				bringMobTo(enemy)
@@ -7474,7 +7667,8 @@ local function questProgress()
 			if d:IsA("TextLabel") and d.Visible then
 				local cur, need = string.match(d.Text or "", "(%d+)%s*/%s*(%d+)")
 				if cur and need then
-					return tonumber(cur), tonumber(need)
+					-- PATCH: 2026-12-30 terceiro retorno = nome do label que casou (evidencia p/ qdone/poll).
+					return tonumber(cur), tonumber(need), d.Name
 				end
 			end
 		end
@@ -7489,7 +7683,7 @@ local function questProgress()
 		if d:IsA("TextLabel") and d.Visible then
 			local cur, need = string.match(d.Text or "", "(%d+)%s*/%s*(%d+)")
 			if cur and need then
-				return tonumber(cur), tonumber(need)
+				return tonumber(cur), tonumber(need), d.Name
 			end
 		end
 	end
@@ -7562,37 +7756,137 @@ local function autoFarmLoop()
 			if q then
 				giverPos, giverName = findQuestGiverNear(pick.Pos)
 			end
+			-- PATCH: 2026-12-30 (revisao) chegada ao giver vira gate: moveTo
+			-- falso ou distH>6 => retry do ciclo sem invocar remote de longe.
+			local giverFailed = false
 			if giverPos and (giverPos - pick.Pos).Magnitude < 2500 then
+				local moveOk = false
 				if pick.Underwater then
-					moveToStepped(giverPos + Vector3.new(0, 8, 0))
+					moveOk = moveToStepped(giverPos + Vector3.new(0, 8, 0))
 				else
-					moveTo(giverPos + Vector3.new(0, 8, 0))
+					moveOk = moveTo(giverPos + Vector3.new(0, 8, 0))
 				end
+				-- PATCH: 2026-12-30 chegada verificada no giver (hold + espera
+				-- ate distH<=6, padrao Nousigi) antes do remote de quest;
+				-- antes o jogador caia do +8 durante o invoke.
+				holdPosition(CFrame.new(giverPos + Vector3.new(0, 8, 0)))
 				log(("AutoFarm quest giver %s near spawn %s dist=%d"):format(tostring(giverName), pick.Mob, math.floor((giverPos - pick.Pos).Magnitude)))
+				local tG = os.clock()
+				while os.clock() - tG < 4 and not Run.stop and not FarmStop.stop do
+					local rG = hrp()
+					if not rG then
+						break
+					end
+					local hd = (Vector3.new(rG.Position.X, 0, rG.Position.Z) - Vector3.new(giverPos.X, 0, giverPos.Z)).Magnitude
+					if hd <= 6 then
+						break
+					end
+					holdPosition(CFrame.new(giverPos + Vector3.new(0, 8, 0)))
+					task.wait(0.3)
+				end
+				local distHFinal = 9999
+				local rG2 = hrp()
+				if rG2 then
+					distHFinal = (Vector3.new(rG2.Position.X, 0, rG2.Position.Z) - Vector3.new(giverPos.X, 0, giverPos.Z)).Magnitude
+					log(("AutoFarm giver chegada distH=%d distV=%d"):format(math.floor(distHFinal), math.floor(math.abs(rG2.Position.Y - giverPos.Y))))
+				end
+				if not moveOk or distHFinal > 6 then
+					giverFailed = true
+				end
 			else
 				moveTo(pick.Pos + Vector3.new(0, 15, 0))
 			end
+			if giverFailed then
+				Panel.action("Auto Farm: nao consegui chegar ao NPC da quest — tentando de novo...")
+				log("AutoFarm giver nao alcancado — retry sem StartQuest")
+				task.wait(0.5)
+				continue
+			end
 		end
-		if q and not questActive then
-			pcall(function()
+		-- PATCH: 2026-12-30 aceite revalidado: loga ok/err dos dois pcall,
+		-- trata erro como recusa (antes res=nil de erro caia como sucesso) e
+		-- faz poll ate a GUI mostrar progresso nao-cheio apos o StartQuest.
+		-- Progresso cheio na entrada (quest antiga completa) forca re-aceite.
+		local seenNotFull = false
+		-- PATCH: 2026-12-30 (revisao) snapshot pre-StartQuest: mudanca de
+		-- tupla (cur/need) apos o aceite tambem prova reset, sem exigir
+		-- amostra cur<need (lag da GUI pode esconder o 0/8).
+		local seenChanged = false
+		local preCur, preNeed = nil, nil
+		if q then
+			preCur, preNeed = questProgress()
+		end
+		local function abandonAndStart()
+			local okAb, errAb = pcall(function()
 				CommF:InvokeServer("AbandonQuest")
 			end)
+			if not okAb then
+				-- PATCH: 2026-12-30 (revisao) abandon falhou: retry 1x explicito
+				-- (antes seguia p/ StartQuest e o poll podia ler a quest antiga).
+				log("AutoFarm AbandonQuest falhou (" .. tostring(errAb) .. ") — retry 1x")
+				task.wait(0.5)
+				okAb, errAb = pcall(function()
+					CommF:InvokeServer("AbandonQuest")
+				end)
+				if not okAb then
+					Panel.action("Auto Farm: AbandonQuest falhou 2x — aceite incerto, logando p/ conferencia.")
+				end
+			end
 			task.wait(0.15)
-			local res = nil
-			pcall(function()
-				res = CommF:InvokeServer("StartQuest", q.Name, q.Idx)
+			local okSq, res = pcall(function()
+				return CommF:InvokeServer("StartQuest", q.Name, q.Idx)
 			end)
-			if type(res) == "string" and res ~= "" then
-				Panel.action(("Auto Farm: StartQuest %s recusou (%s) — farmando %s mesmo assim."):format(q.Name, res, pick.Mob))
-				log("Auto Farm StartQuest " .. q.Name .. ": " .. res)
+			log(("AutoFarm AbandonQuest ok=%s err=%s | StartQuest ok=%s res=%s"):format(tostring(okAb), tostring(errAb), tostring(okSq), tostring(res)))
+			if not okSq or (type(res) == "string" and res ~= "") then
+				Panel.action(("Auto Farm: StartQuest %s recusou (%s) — farmando %s mesmo assim."):format(q.Name, tostring(res), pick.Mob))
+				log("Auto Farm StartQuest " .. q.Name .. ": " .. tostring(res))
 			else
 				Panel.action(("Auto Farm: quest %s [%d] — derrotar %s x%d"):format(q.Name, q.Idx, pick.Mob, q.Count))
 			end
-		elseif q then
-			log(("Auto Farm: quest %s ja ativa (%s) — nao reiniciando"):format(q.Name, tostring(questTitleText())))
+		end
+		local function pollQuestReset(tag)
+			local t0 = os.clock()
+			while os.clock() - t0 < 6 and not Run.stop and not FarmStop.stop do
+				local cur, need, lbl = questProgress()
+				-- PATCH: 2026-12-30 (revisao) poll valida need==q.Count e titulo
+				-- (mesma guarda do qdone) + aceita mudanca de tupla vs snapshot.
+				local titleP = string.lower(questTitleText())
+				local labelOk = cur ~= nil and need ~= nil and need == q.Count and (titleP == "" or string.find(titleP, mobLower, 1, true) ~= nil)
+				if labelOk and cur < need then
+					seenNotFull = true
+					log(("AutoFarm pollQuestReset ok tag=%s progress=%d/%d label=%s title=%q"):format(tag, cur, need, tostring(lbl), questTitleText()))
+					return true
+				end
+				if labelOk and preCur ~= nil and (cur ~= preCur or need ~= preNeed) then
+					seenChanged = true
+					log(("AutoFarm pollQuestReset mudou tag=%s pre=%s/%s agora=%d/%d label=%s title=%q"):format(tag, tostring(preCur), tostring(preNeed), cur, need, tostring(lbl), questTitleText()))
+					return true
+				end
+				task.wait(0.4)
+			end
+			local cur, need, lbl = questProgress()
+			log(("AutoFarm pollQuestReset timeout tag=%s title=%q progress=%s/%s label=%s"):format(tag, questTitleText(), tostring(cur), tostring(need), tostring(lbl)))
+			return false
+		end
+		-- PATCH: 2026-12-30 (revisao) sem remote de quest apos stop; entrada so
+		-- forca re-aceite/se-marca com label validado (need==q.Count).
+		if q and not questActive and not AF.stop and not FarmStop.stop and not Run.stop then
+			abandonAndStart()
+			pollQuestReset("startquest")
+		elseif q and not AF.stop then
+			local cur0, need0, lbl0 = questProgress()
+			log(("Auto Farm: quest %s ja ativa (%s) — nao reiniciando progress=%s/%s label=%s"):format(q.Name, tostring(questTitleText()), tostring(cur0), tostring(need0), tostring(lbl0)))
+			if cur0 and need0 and need0 == q.Count and cur0 >= need0 then
+				log("AutoFarm entrada com progresso cheio — abandon+start+poll")
+				abandonAndStart()
+				pollQuestReset("reaccept")
+			elseif cur0 and need0 and need0 == q.Count and cur0 < need0 then
+				seenNotFull = true
+			end
 		end
 		Panel.action(("Auto Farm: nível %d — alvo %s [Lv %d] a %s studs%s"):format(level, pick.Mob, pick.SpawnLevel, pick.Dist >= 0 and tostring(math.floor(pick.Dist)) or "?", q and "" or " (sem quest multi-mob, farmando direto)"))
 		log(("AutoFarm pick level=%d mob=%s spawnLv=%d dist=%s quest=%s"):format(level, pick.Mob, pick.SpawnLevel, tostring(pick.Dist and math.floor(pick.Dist) or -1), tostring(q and q.Name)))
+		local mismatchLogged = false
 		local function qdone()
 			if not q then
 				return false
@@ -7601,10 +7895,23 @@ local function autoFarmLoop()
 			if titleQ ~= "" and not string.find(titleQ, mobLower, 1, true) then
 				return false
 			end
-			local cur, need = questProgress()
+			local cur, need, lbl = questProgress()
 			if cur and need then
+				if need ~= q.Count then
+					if not mismatchLogged then
+						mismatchLogged = true
+						log(("AutoFarm qdone label estranho need=%d esperado=%d label=%s title=%q"):format(need, q.Count, tostring(lbl), questTitleText()))
+					end
+					return false
+				end
 				Panel.action(("Auto Farm: %s %d/%d"):format(q.Mob, cur, need))
-				return cur >= need
+				if cur < need then
+					seenNotFull = true
+				end
+				-- PATCH: 2026-12-30 so completa se progresso nao-cheio (ou mudanca
+				-- de tupla pos-StartQuest) foi visto neste ciclo (antes o 8/8
+				-- antigo fechava no tick 1).
+				return (seenNotFull or seenChanged) and cur >= need
 			end
 			return false
 		end
@@ -7618,6 +7925,9 @@ local function autoFarmLoop()
 			bringMob = true,
 			radius = 400,
 		})
+		if ok and not AF.stop then
+			task.wait(1)
+		end
 		if why == "needSubmerged" and not AF.stop then
 			Panel.action("Auto Farm: jogador voltou à superfície — repetindo o portal submerso...")
 			log("AutoFarm farmUntil needSubmerged -> re-travel portal")
