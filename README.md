@@ -4073,9 +4073,79 @@ end
 local Remotes = ReplicatedStorage:WaitForChild("Remotes")
 local OnTalkToNPC = Remotes:WaitForChild("OnTalkToNPC")
 local CommF = Remotes:WaitForChild("CommF_")
+local CommE = Remotes:WaitForChild("CommE", 10)
 local RF_CaveDungeonAction = Net:WaitForChild("RF/CaveDungeonAction")
 local RF_SubmarineWorkerSpeak = Net:WaitForChild("RF/SubmarineWorkerSpeak")
 local RF_SubmarineTransportation = Net:WaitForChild("RF/SubmarineTransportation")
+
+-- PATCH: 2026-12-30 haki automatico ao iniciar a sessao/respawnar (pedido do
+-- dono). Padrao convergente dos opensources lidos: Buso via CommF_ "Buso"
+-- guardado por HasBuso no Character; Ken (v1/v2, mesmo remote) via
+-- CommE "Ken",true guardado por tag Ken/KenActive e respeitando KenDisabled.
+local hakiLatchFor, hakiLatchAt = nil, 0
+
+local function ensureHakis(tag)
+	local c = char()
+	if not c then
+		return
+	end
+	-- PATCH: 2026-12-30 (revisao) latch de 5s por personagem (init+respawn+
+	-- sessao nao duplicam no lag de replicacao) + recheck pos-invoke no log.
+	if hakiLatchFor == c and os.clock() - hakiLatchAt < 5 then
+		return
+	end
+	hakiLatchFor, hakiLatchAt = c, os.clock()
+	if not c:FindFirstChild("HasBuso") then
+		local okB, resB = pcall(function()
+			return CommF:InvokeServer("Buso")
+		end)
+		log(("HAKI Buso ativado tag=%s ok=%s res=%s"):format(tostring(tag), tostring(okB), tostring(resB)))
+		task.wait(0.3)
+		log(("HAKI Buso recheck tag=%s hasBuso=%s"):format(tostring(tag), tostring(c.Parent ~= nil and c:FindFirstChild("HasBuso") ~= nil)))
+	end
+	local kenOn = false
+	pcall(function()
+		kenOn = CollectionService:HasTag(c, "Ken")
+	end)
+	if not kenOn then
+		pcall(function()
+			kenOn = LocalPlayer:GetAttribute("KenActive") == true
+		end)
+	end
+	if not kenOn then
+		pcall(function()
+			kenOn = c:GetAttribute("KenActive") == true
+		end)
+	end
+	local kenDisabled = c:FindFirstChild("KenDisabled") ~= nil
+	if not kenOn and not kenDisabled and CommE then
+		local okK, errK = pcall(function()
+			CommE:FireServer("Ken", true)
+		end)
+		log(("HAKI Ken ativado/v1v2 tag=%s ok=%s err=%s"):format(tostring(tag), tostring(okK), tostring(errK)))
+		task.wait(0.3)
+		local kenAfter = false
+		pcall(function()
+			kenAfter = CollectionService:HasTag(c, "Ken")
+		end)
+		log(("HAKI Ken recheck tag=%s kenTag=%s"):format(tostring(tag), tostring(kenAfter)))
+	end
+end
+
+LocalPlayer.CharacterAdded:Connect(function()
+	task.wait(1)
+	ensureHakis("respawn")
+end)
+
+task.spawn(function()
+	for _ = 1, 20 do
+		if char() then
+			ensureHakis("init")
+			return
+		end
+		task.wait(0.5)
+	end
+end)
 
 local AbilityModel = nil
 do
@@ -4394,7 +4464,10 @@ local function applyBoatNoclip(boat, quiet)
 		end
 	end
 	if not quiet then
-		log(("BOAT noclip applied boat=%s parts=%d"):format(tostring(boat.Name), n))
+		-- PATCH: 2026-12-30 noclip cliente mantido (deck/personagem), mas o
+		-- avanco do barco e do servidor: Sim.isBlocked exclui o proprio barco
+		-- e testa mapa/procedural — parede real nao atravessa com CanCollide.
+		log(("BOAT noclip(cliente) applied boat=%s parts=%d (avanco e servidor; recovery=eixo+respawn)"):format(tostring(boat.Name), n))
 	end
 	return n
 end
@@ -4637,6 +4710,7 @@ local function ensureBoatSeated()
 end
 
 local boatGateCacheSeat, boatGateCacheAt = nil, 0
+local lastWedgedRespawnAt = 0
 
 local function driveBoatTo(targetPos, timeoutSec)
 	local seat = Boat.seat
@@ -4930,9 +5004,20 @@ local function driveBoatTo(targetPos, timeoutSec)
 				immobileWindows = 0
 			end
 			local respawnedNow = false
-			if not respawnTried and (seatPos - startSeatPos).Magnitude < 50 and os.clock() - driveStartAt > 20 then
+			-- PATCH: 2026-12-30 encalhado repetido perto de ilha tambem respawna
+			-- (alem de congelado no spawn): noclip cliente nao atravessa a
+			-- colisao do servidor (Sim.isBlocked), entao sair da wedged = barco
+			-- novo no dealer com heading limpo. Limitado a perto da ilha e 1x/drive.
+			-- PATCH: 2026-12-30 (revisao) respawn por encalhe so perto do dealer
+			-- (viagem+BuyBoat) e com throttle global de 10min entre drives.
+			local rDl = hrp()
+			local wedgedNearIsland = stuckCount >= 4 and movedWindow < 5 and islNow ~= nil and islNow < 800 and rDl ~= nil and (rDl.Position - KNOWN_BOAT_DEALER_POS).Magnitude < 3000 and os.clock() - lastWedgedRespawnAt > 600
+			if not respawnTried and (((seatPos - startSeatPos).Magnitude < 50 and os.clock() - driveStartAt > 20) or wedgedNearIsland) then
 				respawnTried = true
-				log("BOAT drive frozen at spawn — respawning boat")
+				if wedgedNearIsland then
+					lastWedgedRespawnAt = os.clock()
+				end
+				log("BOAT drive frozen/wedged at spawn — respawning boat wedged=" .. tostring(wedgedNearIsland))
 				setSteer(nil)
 				setReverse(false)
 				sendKey("W", false)
@@ -4994,7 +5079,9 @@ local function driveBoatTo(targetPos, timeoutSec)
 			if immobileWindows >= 1 and os.clock() >= unstickUntil then
 				stuckCount = stuckCount + 1
 				immobileWindows = 0
-				unstickUntil = os.clock() + 8
+				-- PATCH: 2026-12-30 re mais longa a cada ciclo (pivot do Sim a
+				-- speed=0 gira o heading com o steer; insistir 8s fixos nao saia).
+				unstickUntil = os.clock() + math.min(8 + stuckCount * 2, 16)
 				unstickSide = lastCrossY < 0 and "A" or "D"
 				log(("BOAT drive stuck #%d moved8=%d isl=%s dist=%d -> unstick reverse+steer %s"):format(stuckCount, math.floor(movedWindow), tostring(islNow and math.floor(islNow) or -1), math.floor(flatDist), tostring(unstickSide)))
 			end
@@ -5016,6 +5103,11 @@ local function driveBoatTo(targetPos, timeoutSec)
 			end
 			setReverse(true)
 			local guidedSteer = unstickSide
+			-- PATCH: 2026-12-30 (revisao) fora do exit o lado vem da paridade
+			-- (unstickSide fixo nunca alternava no modo target).
+			if routeMode ~= "exit" then
+				guidedSteer = (stuckCount % 2 == 0) and "A" or "D"
+			end
 			if routeMode == "exit" and exitWP then
 				local f0 = seat.CFrame.LookVector * Vector3.new(1, 0, 1)
 				local d0 = Vector3.new(exitWP.X - seatPos.X, 0, exitWP.Z - seatPos.Z)
@@ -5023,6 +5115,11 @@ local function driveBoatTo(targetPos, timeoutSec)
 					local cx = f0.Unit.Z * d0.Unit.X - f0.Unit.X * d0.Unit.Z
 					guidedSteer = cx < -0.12 and "A" or cx > 0.12 and "D" or nil
 				end
+			end
+			-- PATCH: 2026-12-30 sem steer guiado, alterna o lado por ciclo
+			-- (pivotar sempre pro mesmo lado mantinha a proa na pedra).
+			if not guidedSteer then
+				guidedSteer = (stuckCount % 2 == 0) and "A" or "D"
 			end
 			setSteer(guidedSteer)
 		else
@@ -5816,10 +5913,29 @@ end
 
 local function returnFromSubmerged(targetPos)
 	local root0 = hrp()
-	if not root0 or root0.Position.Y > -200 then
+	-- PATCH: 2026-12-30 (revisao) sem HRP nao e sucesso: aguarda o personagem
+	-- (ate 5s) e falha fechando — LeaveAbnormally/reset ficam com o caller.
+	for _ = 1, 10 do
+		if root0 then
+			break
+		end
+		task.wait(0.5)
+		root0 = hrp()
+	end
+	if not root0 then
+		return false
+	end
+	if root0.Position.Y > -200 then
 		return true
 	end
-	local workerPos = nil
+	-- PATCH: 2026-12-30 saida submersa espelha a entrada (travelSubmerged):
+	-- decompile SubmarineTransportationController.InitializeNPC registra
+	-- "Submarine Worker2" e OpenPortalMenu so roda dentro do dialogo
+	-- (GetAvailableLocations -> InitiateTeleport). Sem CommF NPC o servidor
+	-- nao tem sessao de dialogo e o teleporte nao sai do lugar (sintoma:
+	-- preso na ilha submersa). Fallback oficial p/ preso: "LeaveAbnormally"
+	-- no mesmo remote (SubmergedIslandController.RequestLeaveIslandAbnormally).
+	local workerPos, workerName = nil, "Submarine Worker2"
 	for _, folder in ipairs({ Workspace:FindFirstChild("NPCs"), ReplicatedStorage:FindFirstChild("NPCs") }) do
 		if folder and not workerPos then
 			for _, m in ipairs(folder:GetChildren()) do
@@ -5829,6 +5945,7 @@ local function returnFromSubmerged(targetPos)
 					end)
 					if ok and cf.Position.Y < -100 then
 						workerPos = cf.Position
+						workerName = m.Name
 						break
 					end
 				end
@@ -5838,53 +5955,99 @@ local function returnFromSubmerged(targetPos)
 	if not workerPos then
 		workerPos = Vector3.new(11427.92, -2156.36, 9726.24)
 	end
-	log(("SUBMARINE return: going to Worker2 pos=%s"):format(tostring(workerPos)))
-	moveTo(workerPos + Vector3.new(0, 6, 0))
-	task.wait(0.5)
-	local okL, locs = pcall(function()
-		return RF_SubmarineTransportation:InvokeServer("GetAvailableLocations")
-	end)
-	log(("SUBMARINE return GetAvailableLocations ok=%s type=%s"):format(tostring(okL), tostring(type(locs))))
-	if not okL or type(locs) ~= "table" then
-		return false
+	log(("SUBMARINE return: going to Worker2 %s pos=%s"):format(tostring(workerName), tostring(workerPos)))
+	local arrivedW = moveToStepped(workerPos + Vector3.new(0, 6, 0))
+	if not arrivedW then
+		arrivedW = moveTo(workerPos + Vector3.new(0, 6, 0))
 	end
-	local best, bestD = nil, nil
-	for _, e in pairs(locs) do
-		if type(e) == "table" and e.Name and e.EndLocation then
-			local ep = typeof(e.EndLocation) == "CFrame" and e.EndLocation.Position or e.EndLocation
-			if typeof(ep) == "Vector3" then
-				local d = targetPos and (ep - targetPos).Magnitude or 0
-				if not bestD or d < bestD then
-					best, bestD = e, d
+	task.wait(0.5)
+	local rW = hrp()
+	local distW = rW and (workerPos - rW.Position).Magnitude or 9999
+	log(("SUBMARINE return worker arrived=%s dist=%d"):format(tostring(arrivedW), math.floor(distW)))
+	-- PATCH: 2026-12-30 (revisao) sem chegada nao invoca dialogo/portal;
+	-- qualquer falha do portal cai no LeaveAbnormally abaixo (nunca return
+	-- prematuro antes dele) e stop nao dispara efeito colateral.
+	if distW <= 60 and not Run.stop and not FarmStop.stop then
+		local okNpc, resNpc = pcall(function()
+			return CommF:InvokeServer("NPC", workerName)
+		end)
+		log(("SUBMARINE return CommF NPC %s ok=%s res=%s"):format(tostring(workerName), tostring(okNpc), tostring(resNpc)))
+		task.wait(0.5)
+		local okL, locs = pcall(function()
+			return RF_SubmarineTransportation:InvokeServer("GetAvailableLocations")
+		end)
+		log(("SUBMARINE return GetAvailableLocations ok=%s type=%s"):format(tostring(okL), tostring(type(locs))))
+		if okL and type(locs) == "table" then
+			local best, bestD = nil, nil
+			for _, e in pairs(locs) do
+				if type(e) == "table" and e.Name and e.EndLocation then
+					local ep = typeof(e.EndLocation) == "CFrame" and e.EndLocation.Position or e.EndLocation
+					if typeof(ep) == "Vector3" then
+						local d = targetPos and (ep - targetPos).Magnitude or 0
+						if not bestD or d < bestD then
+							best, bestD = e, d
+						end
+					end
 				end
 			end
+			if best then
+				log(("SUBMARINE return destino=%s distAlvo=%d"):format(tostring(best.Name), math.floor(bestD or -1)))
+				local okT, resT = pcall(function()
+					return RF_SubmarineTransportation:InvokeServer("InitiateTeleport", best)
+				end)
+				log(("SUBMARINE return InitiateTeleport ok=%s type=%s res=%s"):format(tostring(okT), tostring(type(resT)), tostring(resT)))
+				local t = 0
+				repeat
+					task.wait(0.3)
+					t = t + 0.3
+					local rN = hrp()
+					if rN and rN.Position.Y > -200 then
+						break
+					end
+				until t > 20 or Run.stop or FarmStop.stop
+				local rEnd = hrp()
+				local surfaced = rEnd ~= nil and rEnd.Position.Y > -200
+				log(("SUBMARINE return surfaced=%s Y=%s"):format(tostring(surfaced), tostring(rEnd and math.floor(rEnd.Position.Y) or -9999)))
+				if surfaced then
+					task.wait(0.8)
+					return true
+				end
+			else
+				log("SUBMARINE return: nenhuma location utilizavel na lista — LeaveAbnormally")
+			end
+		else
+			log("SUBMARINE return GetAvailableLocations falhou — LeaveAbnormally")
 		end
+	else
+		log("SUBMARINE return worker distante/stop — direto p/ LeaveAbnormally")
 	end
-	if not best then
-		log("SUBMARINE return: nenhuma location utilizavel na lista")
+	if Run.stop or FarmStop.stop then
 		return false
 	end
-	log(("SUBMARINE return destino=%s distAlvo=%d"):format(tostring(best.Name), math.floor(bestD or -1)))
-	local okT, resT = pcall(function()
-		return RF_SubmarineTransportation:InvokeServer("InitiateTeleport", best)
+	-- PATCH: 2026-12-30 fallback oficial de emergencia (decompile
+	-- SubmergedIslandController.RequestLeaveIslandAbnormally:520-530/70-79):
+	-- sem dialogo/portal o jogo expoe esta saida no mesmo remote.
+	log("SUBMARINE return portal falhou — LeaveAbnormally (saida oficial de emergencia)")
+	local okLv, resLv = pcall(function()
+		return RF_SubmarineTransportation:InvokeServer("LeaveAbnormally")
 	end)
-	log(("SUBMARINE return InitiateTeleport ok=%s type=%s res=%s"):format(tostring(okT), tostring(type(resT)), tostring(resT)))
-	local t = 0
+	log(("SUBMARINE return LeaveAbnormally ok=%s res=%s"):format(tostring(okLv), tostring(resLv)))
+	local t2 = 0
 	repeat
 		task.wait(0.3)
-		t = t + 0.3
-		local rN = hrp()
-		if rN and rN.Position.Y > -200 then
+		t2 = t2 + 0.3
+		local rN2 = hrp()
+		if rN2 and rN2.Position.Y > -200 then
 			break
 		end
-	until t > 20 or Run.stop or FarmStop.stop
-	local rEnd = hrp()
-	local surfaced = rEnd ~= nil and rEnd.Position.Y > -200
-	log(("SUBMARINE return surfaced=%s Y=%s"):format(tostring(surfaced), tostring(rEnd and math.floor(rEnd.Position.Y) or -9999)))
-	if surfaced then
+	until t2 > 10 or Run.stop or FarmStop.stop
+	local rEnd2 = hrp()
+	local surfaced2 = rEnd2 ~= nil and rEnd2.Position.Y > -200
+	log(("SUBMARINE return LeaveAbnormally surfaced=%s Y=%s"):format(tostring(surfaced2), tostring(rEnd2 and math.floor(rEnd2.Position.Y) or -9999)))
+	if surfaced2 then
 		task.wait(0.8)
 	end
-	return surfaced
+	return surfaced2
 end
 
 local function clickDialogueAbilities()
@@ -5915,6 +6078,7 @@ local function clickDialogueAbilities()
 end
 
 local function openSession()
+	ensureHakis("session")
 	local check = ap({ Type = "Fruits" })
 	if check and check.Type == "Fruits" and hasViewsData(check) then
 		return true
@@ -6414,6 +6578,7 @@ local function farmUntil(check, label, opts)
 	-- PATCH: 2026-12-30 hoverY estavel por engajamento (antes re-sorteado a
 	-- cada iteracao externa, forcando moveTo a cada burst).
 	local hoverEnemy, hoverYStable = nil, nil
+	local descendFails = 0
 
 	while not Run.stop and not FarmStop.stop do
 		if os.clock() > deadline then
@@ -6481,17 +6646,36 @@ local function farmUntil(check, label, opts)
 				else
 					spawn = nearestSpawn(root.Position)
 				end
-				if spawn and spawn.Y < -100 and root.Position.Y > -100 then
+				-- PATCH: 2026-12-30 (revisao2) needSubmerged so com jogador LONGE
+				-- no XZ do spawn (>6000): perto no XZ mas acima de Y=-100 (camada
+				-- de transito) desce pelo ramo abaixo em vez de re-travel portal
+				-- em loop (log 09:32:10).
+				if spawn and spawn.Y < -100 and root.Position.Y > -100 and (Vector3.new(spawn.X, 0, spawn.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude > 6000 then
 					Panel.action(label .. " · spawn submerso mas jogador fora da ilha — nao entrando na agua...")
 					if opts.huntPos then
 						releaseHover()
 						return false, "needSubmerged"
 					end
 				elseif spawn and (spawn - root.Position).Magnitude > 60 then
+					local descendOk
 					if root.Position.Y < -100 then
-						moveToStepped(spawn + Vector3.new(0, 12, 0))
+						descendOk = moveToStepped(spawn + Vector3.new(0, 12, 0))
 					else
-						moveTo(spawn + Vector3.new(0, 12, 0))
+						descendOk = moveTo(spawn + Vector3.new(0, 12, 0))
+					end
+					-- PATCH: 2026-12-30 (revisao2) 3 descidas falhas ao spawn
+					-- submerso => volta ao portal (needSubmerged) em vez de
+					-- insistir na descida a cada ~1,2s ate o deadline.
+					if spawn.Y < -100 then
+						if descendOk then
+							descendFails = 0
+						else
+							descendFails = descendFails + 1
+						end
+						if descendFails >= 3 and opts.huntPos then
+							releaseHover()
+							return false, "needSubmerged"
+						end
 					end
 				end
 			end
@@ -7657,20 +7841,32 @@ local function questTitleText()
 	return lbl and tostring(lbl.Text) or ""
 end
 
-local function questProgress()
+-- PATCH: 2026-12-30 (revisao2) ignora CrewName ("1/25" da tripulacao casava
+-- primeiro e poluía poll/qdone — log 09:32:08) e, com expectNeed, so aceita
+-- label cujo denominador e o da quest esperada.
+local function questProgress(expectNeed)
+	local function scan(container)
+		for _, d in ipairs(container:GetDescendants()) do
+			if d:IsA("TextLabel") and d.Visible and d.Name ~= "CrewName" then
+				local cur, need = string.match(d.Text or "", "(%d+)%s*/%s*(%d+)")
+				if cur and need then
+					local c, n = tonumber(cur), tonumber(need)
+					if expectNeed == nil or n == expectNeed then
+						return c, n, d.Name
+					end
+				end
+			end
+		end
+		return nil, nil, nil
+	end
 	local qf = questFrame()
 	if qf then
 		if not qf.Visible then
 			return nil, nil
 		end
-		for _, d in ipairs(qf:GetDescendants()) do
-			if d:IsA("TextLabel") and d.Visible then
-				local cur, need = string.match(d.Text or "", "(%d+)%s*/%s*(%d+)")
-				if cur and need then
-					-- PATCH: 2026-12-30 terceiro retorno = nome do label que casou (evidencia p/ qdone/poll).
-					return tonumber(cur), tonumber(need), d.Name
-				end
-			end
+		local c, n, lbl = scan(qf)
+		if c ~= nil then
+			return c, n, lbl
 		end
 		return nil, nil
 	end
@@ -7679,18 +7875,17 @@ local function questProgress()
 	if not main then
 		return nil, nil
 	end
-	for _, d in ipairs(main:GetDescendants()) do
-		if d:IsA("TextLabel") and d.Visible then
-			local cur, need = string.match(d.Text or "", "(%d+)%s*/%s*(%d+)")
-			if cur and need then
-				return tonumber(cur), tonumber(need), d.Name
-			end
-		end
+	local c, n, lbl = scan(main)
+	if c ~= nil then
+		return c, n, lbl
 	end
 	return nil, nil
 end
 
 local function autoFarmLoop()
+	-- PATCH: 2026-12-30 (revisao2) quest errada de mesmo Count (titulo vazio
+	-- nao identifica o mob): ciclo inteiro sem o cur andar => forceReaccept.
+	local forceReaccept = false
 	while AF.active and not AF.stop do
 		if not alive() then
 			Panel.action("Auto Farm: aguardando renascer...")
@@ -7738,6 +7933,33 @@ local function autoFarmLoop()
 				end
 			end
 		end
+		-- PATCH: 2026-12-30 alvo acima da agua mas jogador submerso (quest
+		-- submersa anterior): sair pelo Worker2 antes de viajar ao spawn —
+		-- antes o tween cruzava o teto da ilha e o farm ficava preso embaixo.
+		if not pick.Underwater then
+			local rS = hrp()
+			if rS and rS.Position.Y < -200 then
+				Panel.action("Auto Farm: alvo acima da água — saindo da ilha submersa pelo Submarine Worker2...")
+				log("AutoFarm submerged player + target above water — returnFromSubmerged")
+				if not returnFromSubmerged(pick.Pos) then
+					-- PATCH: 2026-12-30 (revisao) stop nao mata o personagem;
+					-- apos o reset o ciclo reavalia do topo (continue).
+					if Run.stop or FarmStop.stop or AF.stop then
+						log("AutoFarm returnFromSubmerged falhou mas stop ativo — sem reset")
+					else
+						log("AutoFarm returnFromSubmerged falhou — reset como ultimo recurso")
+						local hhS = hum()
+						if hhS then
+							pcall(function()
+								hhS.Health = 0
+							end)
+						end
+						task.wait(3)
+						continue
+					end
+				end
+			end
+		end
 		if q and q.Name == "FishmanQuest" and pick.Pos then
 			local r0 = hrp()
 			if r0 and (pick.Pos - r0.Position).Magnitude > 10000 then
@@ -7750,14 +7972,23 @@ local function autoFarmLoop()
 			end
 		end
 		local titleNow = string.lower(questTitleText())
-		local questActive = q ~= nil and titleNow ~= "" and string.find(titleNow, mobLower, 1, true) ~= nil
+		-- PATCH: 2026-12-30 (revisao2) titulo volta vazio na GUI atual (log
+		-- 09:32:08: title="") — quest ativa = label de progresso validado
+		-- presente (need==q.Count); titulo fica so como evidencia no log.
+		-- Antes: title="" => questActive sempre falso => Abandon+Start a cada
+		-- ciclo resetando o progresso da quest.
+		local preActiveCur = q and questProgress(q.Count) or nil
+		local questActive = q ~= nil and preActiveCur ~= nil and not forceReaccept
 		if pick.Pos and submergedOk and not questActive then
 			local giverPos, giverName = nil, nil
 			if q then
 				giverPos, giverName = findQuestGiverNear(pick.Pos)
 			end
-			-- PATCH: 2026-12-30 (revisao) chegada ao giver vira gate: moveTo
-			-- falso ou distH>6 => retry do ciclo sem invocar remote de longe.
+			-- PATCH: 2026-12-30 (revisao) chegada ao giver vira gate pela
+			-- distancia MEDIDA apos o hold (distHFinal>6 => retry sem remote).
+			-- (revisao2) moveOk fora do gate: holdPosition ja snapou o HRP p/
+			-- giver+8 com distH=0 mesmo com moveTo falso — log 09:31:18
+			-- retryava sem StartQuest estando no NPC.
 			local giverFailed = false
 			if giverPos and (giverPos - pick.Pos).Magnitude < 2500 then
 				local moveOk = false
@@ -7788,9 +8019,9 @@ local function autoFarmLoop()
 				local rG2 = hrp()
 				if rG2 then
 					distHFinal = (Vector3.new(rG2.Position.X, 0, rG2.Position.Z) - Vector3.new(giverPos.X, 0, giverPos.Z)).Magnitude
-					log(("AutoFarm giver chegada distH=%d distV=%d"):format(math.floor(distHFinal), math.floor(math.abs(rG2.Position.Y - giverPos.Y))))
+					log(("AutoFarm giver chegada moveOk=%s distH=%d distV=%d"):format(tostring(moveOk), math.floor(distHFinal), math.floor(math.abs(rG2.Position.Y - giverPos.Y))))
 				end
-				if not moveOk or distHFinal > 6 then
+				if distHFinal > 6 then
 					giverFailed = true
 				end
 			else
@@ -7814,7 +8045,7 @@ local function autoFarmLoop()
 		local seenChanged = false
 		local preCur, preNeed = nil, nil
 		if q then
-			preCur, preNeed = questProgress()
+			preCur, preNeed = questProgress(q.Count)
 		end
 		local function abandonAndStart()
 			local okAb, errAb = pcall(function()
@@ -7847,7 +8078,7 @@ local function autoFarmLoop()
 		local function pollQuestReset(tag)
 			local t0 = os.clock()
 			while os.clock() - t0 < 6 and not Run.stop and not FarmStop.stop do
-				local cur, need, lbl = questProgress()
+				local cur, need, lbl = questProgress(q.Count)
 				-- PATCH: 2026-12-30 (revisao) poll valida need==q.Count e titulo
 				-- (mesma guarda do qdone) + aceita mudanca de tupla vs snapshot.
 				local titleP = string.lower(questTitleText())
@@ -7864,7 +8095,7 @@ local function autoFarmLoop()
 				end
 				task.wait(0.4)
 			end
-			local cur, need, lbl = questProgress()
+			local cur, need, lbl = questProgress(q.Count)
 			log(("AutoFarm pollQuestReset timeout tag=%s title=%q progress=%s/%s label=%s"):format(tag, questTitleText(), tostring(cur), tostring(need), tostring(lbl)))
 			return false
 		end
@@ -7873,20 +8104,21 @@ local function autoFarmLoop()
 		if q and not questActive and not AF.stop and not FarmStop.stop and not Run.stop then
 			abandonAndStart()
 			pollQuestReset("startquest")
+			forceReaccept = false
 		elseif q and not AF.stop then
-			local cur0, need0, lbl0 = questProgress()
+			local cur0, need0, lbl0 = questProgress(q.Count)
 			log(("Auto Farm: quest %s ja ativa (%s) — nao reiniciando progress=%s/%s label=%s"):format(q.Name, tostring(questTitleText()), tostring(cur0), tostring(need0), tostring(lbl0)))
 			if cur0 and need0 and need0 == q.Count and cur0 >= need0 then
 				log("AutoFarm entrada com progresso cheio — abandon+start+poll")
 				abandonAndStart()
 				pollQuestReset("reaccept")
+				forceReaccept = false
 			elseif cur0 and need0 and need0 == q.Count and cur0 < need0 then
 				seenNotFull = true
 			end
 		end
 		Panel.action(("Auto Farm: nível %d — alvo %s [Lv %d] a %s studs%s"):format(level, pick.Mob, pick.SpawnLevel, pick.Dist >= 0 and tostring(math.floor(pick.Dist)) or "?", q and "" or " (sem quest multi-mob, farmando direto)"))
 		log(("AutoFarm pick level=%d mob=%s spawnLv=%d dist=%s quest=%s"):format(level, pick.Mob, pick.SpawnLevel, tostring(pick.Dist and math.floor(pick.Dist) or -1), tostring(q and q.Name)))
-		local mismatchLogged = false
 		local function qdone()
 			if not q then
 				return false
@@ -7895,15 +8127,10 @@ local function autoFarmLoop()
 			if titleQ ~= "" and not string.find(titleQ, mobLower, 1, true) then
 				return false
 			end
-			local cur, need, lbl = questProgress()
+			local cur, need, lbl = questProgress(q.Count)
+			-- PATCH: 2026-12-30 (revisao2) need==q.Count garantido por
+			-- questProgress(expectNeed); ramo "label estranho" removido (morto).
 			if cur and need then
-				if need ~= q.Count then
-					if not mismatchLogged then
-						mismatchLogged = true
-						log(("AutoFarm qdone label estranho need=%d esperado=%d label=%s title=%q"):format(need, q.Count, tostring(lbl), questTitleText()))
-					end
-					return false
-				end
 				Panel.action(("Auto Farm: %s %d/%d"):format(q.Mob, cur, need))
 				if cur < need then
 					seenNotFull = true
@@ -7935,6 +8162,16 @@ local function autoFarmLoop()
 			continue
 		end
 		if not ok and not AF.stop then
+			-- PATCH: 2026-12-30 (revisao2) timeout sem o cur andar vs a entrada
+			-- => o label validado era de OUTRA quest (mesmo Count): forca
+			-- abandon+start no proximo ciclo em vez de repetir os 420s.
+			if q and preActiveCur ~= nil and why ~= "needSubmerged" then
+				local curAfter = questProgress(q.Count)
+				if curAfter == preActiveCur then
+					forceReaccept = true
+					log(("AutoFarm sem progresso no ciclo cur=%s parado — forceReaccept no proximo ciclo"):format(tostring(curAfter)))
+				end
+			end
 			Panel.action("Auto Farm: tempo da quest esgotado, tentando de novo...")
 			task.wait(1.5)
 		end
